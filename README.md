@@ -202,35 +202,65 @@ must-pass band buttons. A header toggle switches every length between
 feet and metres; in metric the sliders step 0.1 m, and all calculations
 stay in feet, so results are the same either way.
 
-**Tabs**
+### Explorer
 
-- **Explorer.** SWR and efficiency bar charts by band, and a table with
-  the NEC2 feedpoint impedance, the impedance after the balun, the SWR at
-  each judged frequency, line/tuner/total loss, and efficiency. Hover
-  over an SWR or impedance cell to see the frequencies it refers to. ⚡
-  marks balun stress.
-- **Best Configs.** Runs the optimizer. The antenna and feed line sliders
-  become site limits (max antenna length, min and max feed line) that
-  shrink the search. The impedance buttons gain an **All** option that
-  ranks across all three line impedances; choosing a single impedance
-  searches only that line. Nothing runs until you press **Find best
-  configurations**; the button shows the search size and an estimated
-  first-run time. **Cancel** stops the page waiting, while the server
-  finishes the sweep and caches it. Changing a setting after a run shows a
-  "settings changed" note instead of re-running, and settings already
-  computed in this session display immediately. Click a result to load it
-  into the Explorer tab. A warning appears when the minimum feed line is
-  shorter than the antenna height.
-- **Heatmap.** Worst-case SWR for each band against feed line length,
-  10-150 ft in 2 ft rows. Click a row to use that feed line length.
-- **Height.** SWR for each band against antenna height, 10-100 ft in 5 ft
-  steps, on a log scale.
-- **Patterns.** Polar azimuth and elevation gain cuts for each band through
-  the pattern maximum (5° grid, rings every 10 dB), with maximum gain and
-  takeoff angle. A maximum at 85° elevation or higher is labeled NVIS; when
-  it is straight up, the azimuth cut is taken at 45° elevation instead.
+SWR and efficiency bar charts by band, and a table with the NEC2
+feedpoint impedance, the impedance after the balun, the SWR at each
+judged frequency, line/tuner/total loss, and efficiency. Hover over an
+SWR or impedance cell to see the frequencies it refers to. ⚡ marks balun
+stress.
 
-**Caching.** The server keeps NEC2 results in memory, keyed by antenna
+![Explorer tab: controls, pass/fail status, SWR and efficiency charts, and the impedance table](docs/images/explorer.png)
+
+*The startup screen: the ZS6BKW reference antenna, judged at CW + Phone.*
+
+### Best Configs
+
+Runs the optimizer. The antenna and feed line sliders become site limits
+(max antenna length, min and max feed line) that shrink the search. The
+impedance buttons gain an **All** option that ranks across all three line
+impedances; choosing a single impedance searches only that line. Nothing
+runs until you press **Find best configurations**; the button shows the
+search size and an estimated first-run time. **Cancel** stops the page
+waiting, while the server finishes the sweep and caches it. Changing a
+setting after a run shows a "settings changed" note instead of
+re-running, and settings already computed in this session display
+immediately. Click a result to load it into the Explorer tab. A warning
+appears when the minimum feed line is shorter than the antenna height.
+
+![Best Configs tab: site-limit sliders and the top 20 configurations](docs/images/best-configs.png)
+
+*Site limits set to an antenna of at most 110 ft and 40-80 ft of feed
+line, with 40/20/17/12m required.*
+
+### Heatmap
+
+Worst-case SWR for each band against feed line length, 10-150 ft in 2 ft
+rows. Click a row to use that feed line length.
+
+![Heatmap tab: SWR for each band against feed line length](docs/images/heatmap.png)
+
+*The first rows of the table; it continues to 150 ft.*
+
+### Height
+
+SWR for each band against antenna height, 10-100 ft in 5 ft steps, on a
+log scale.
+
+### Patterns
+
+Polar azimuth and elevation gain cuts for each band through the pattern
+maximum (5° grid, rings every 10 dB), with maximum gain and takeoff
+angle. A maximum at 85° elevation or higher is labeled NVIS; when it is
+straight up, the azimuth cut is taken at 45° elevation instead.
+
+![Patterns tab: 20m azimuth and elevation gain cuts](docs/images/patterns.png)
+
+*The startup antenna on 20m: 10.2 dBi at 25° elevation.*
+
+### Caching
+
+The server keeps NEC2 results in memory, keyed by antenna
 length and height (rounded to 0.1 ft) and ground; the browser also caches
 responses. A new antenna length takes about 1-2 s; the Height tab's
 sweep takes about 25 s for a new antenna length or ground. Repeats are
