@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "doublet-server",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": ["doublet_server.py", "--port", "8199"],
+      "port": 8199
+    }
+  ]
+}

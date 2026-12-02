@@ -1,0 +1,1716 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Doublet Antenna Analyzer — NEC2</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0d1117; color: #e8e8e8; }
+  input[type="range"] { height: 6px; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useMemo, useRef } = React;
+
+// ─── Constants ───────────────────────────────────────────────────────
+const C = 299792458; // speed of light m/s
+const M_PER_FT = 0.3048;
+const FEED_IMPEDANCES = [300, 450, 600];
+const BALUN_RATIOS = [1, 2, 4, 6, 9];
+const GROUNDS = ["Poor", "Average", "Good"];
+const MIN_R = 15; // minimum resistance (Ω) for reliable tuner operation
+const DEFAULT_MAX_SWR = 10;
+// impedance extremes at the balun that stress a real (non-ideal) balun
+const BALUN_STRESS_MAX_Z = 2000;
+const BALUN_STRESS_MIN_R = 10;
+const BAND_COLORS = {
+  "160m": "#f472b6", "80m": "#38bdf8",
+  "40m": "#2dd4bf", "30m": "#facc15", "20m": "#a78bfa", "17m": "#fb7185",
+  "15m": "#60a5fa", "12m": "#fb923c", "10m": "#a3e635", "6m": "#e879f9",
+};
+const BAND_NAMES = Object.keys(BAND_COLORS);
+// Startup "must pass" selection: the ZS6BKW's rated bands. 10m is on the
+// maker's list but fails worst-case across its full 28.0-29.7 width, so it
+// starts unchecked (still analyzed and charted, dimmed).
+const DEFAULT_REQUIRED_BANDS = ["40m", "20m", "17m", "12m"];
+
+// ─── NEC2 backend (doublet_server.py) ────────────────────────────────
+// The feedpoint impedance now comes from real NEC2 modeling on the local
+// server; everything downstream (line, balun, tuner) stays client-side.
+const feedpointCache = new Map();
+const heightSweepCache = new Map();
+const bestConfigCache = new Map();
+const patternCache = new Map();
+
+async function fetchJSON(url, signal) {
+  const response = await fetch(url, { signal });
+  if (!response.ok) {
+    let detail = `HTTP ${response.status}`;
+    try {
+      const body = await response.json();
+      if (body.error) detail += `: ${body.error}`;
+    } catch (parseErr) { /* non-JSON error body */ }
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+function useDebounced(value, delayMs) {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
+  return debounced;
+}
+
+// ─── Units (imperial / metric) ───────────────────────────────────────
+// All state and server communication stay in feet; metric is display-only,
+// with sliders stepping in 0.1 m.
+function formatLength(ft, units) {
+  return units === "m" ? `${(ft * M_PER_FT).toFixed(1)} m` : `${Math.round(ft)} ft`;
+}
+
+// Snap a foot value to the active unit's slider grid (1 ft or 0.1 m),
+// clamped so the result never leaves the slider's foot range.
+function snapLengthFt(ft, units, minFt, maxFt) {
+  const snapped = units === "m"
+    ? (Math.round(ft * M_PER_FT * 10) / 10) / M_PER_FT
+    : Math.round(ft);
+  return Math.min(maxFt, Math.max(minFt, snapped));
+}
+
+// Range slider that works in feet or 0.1 m steps; value is always stored
+// in feet by the parent, so the NEC2 API contract is unchanged.
+function LengthSlider({ valueFt, minFt, maxFt, units, color, onChangeFt }) {
+  const metric = units === "m";
+  // Ceil the min / floor the max so every metric stop maps inside the
+  // server's foot limits (e.g. 30.5 m would exceed a 100 ft ceiling).
+  const min = metric ? Math.ceil(minFt * M_PER_FT * 10) / 10 : minFt;
+  const max = metric ? Math.floor(maxFt * M_PER_FT * 10) / 10 : maxFt;
+  const step = metric ? 0.1 : 1;
+  const shown = metric
+    ? Math.min(max, Math.max(min, Math.round(valueFt * M_PER_FT * 10) / 10))
+    : Math.round(valueFt);
+  const handleChange = e => {
+    const raw = +e.target.value;
+    const ft = metric ? raw / M_PER_FT : raw;
+    onChangeFt(Math.min(maxFt, Math.max(minFt, ft)));
+  };
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+      <input type="range" min={min} max={max} step={step} value={shown}
+        onChange={handleChange}
+        style={{ flex: 1, accentColor: color }}
+      />
+      <span style={{
+        fontFamily: "'JetBrains Mono', monospace",
+        fontSize: 16, fontWeight: 700, color: color, minWidth: 62,
+      }}>{metric ? `${shown.toFixed(1)} m` : `${shown} ft`}</span>
+    </div>
+  );
+}
+
+// ─── Transmission line impedance transformation ──────────────────────
+// Velocity factors: solid-dielectric twinlead, windowed line, and
+// nearly-bare open-wire line. Lengths everywhere are physical
+// (tape-measure) feet; the phase length uses the in-line wavelength.
+const LINE_VELOCITY_FACTORS = { 300: 0.80, 450: 0.91, 600: 0.97 };
+function transmissionLineTransform(Zload, Z0, lengthFt, freqMHz, lossDb100ft) {
+  const velocityFactor = LINE_VELOCITY_FACTORS[Z0] ?? 0.91;
+  const lengthM = lengthFt * 0.3048;
+  const lambda = (C * velocityFactor) / (freqMHz * 1e6);
+  const beta = (2 * Math.PI) / lambda;
+  const betaL = beta * lengthM;
+
+  // Attenuation
+  const alphaPerFt = (lossDb100ft / 100) * (Math.log(10) / 20); // Np/ft
+  const alphaL = alphaPerFt * lengthFt;
+
+  // Complex propagation
+  const gamma_real = alphaL;
+  const gamma_imag = betaL;
+
+  // tanh(a+jb) = (sinh(2a) + j*sin(2b)) / (cosh(2a) + cos(2b))
+  const sinh2a = Math.sinh(2 * gamma_real);
+  const sin2b = Math.sin(2 * gamma_imag);
+  const cosh2a = Math.cosh(2 * gamma_real);
+  const cos2b = Math.cos(2 * gamma_imag);
+  const denom = cosh2a + cos2b;
+  const tanhG_r = sinh2a / denom;
+  const tanhG_i = sin2b / denom;
+
+  // Zin = Z0 * (ZL + Z0*tanh) / (Z0 + ZL*tanh)
+  const Rl = Zload.r;
+  const Xl = Zload.x;
+
+  const num_r = Rl + Z0 * tanhG_r;
+  const num_i = Xl + Z0 * tanhG_i;
+
+  const den_r = Z0 + Rl * tanhG_r - Xl * tanhG_i;
+  const den_i = Rl * tanhG_i + Xl * tanhG_r;
+
+  const denMag2 = den_r * den_r + den_i * den_i;
+  if (denMag2 < 1e-10) return { r: 10000, x: 0 };
+
+  const zin_r = Z0 * (num_r * den_r + num_i * den_i) / denMag2;
+  const zin_i = Z0 * (num_i * den_r - num_r * den_i) / denMag2;
+
+  return { r: zin_r, x: zin_i };
+}
+
+// Loss for ladder line (approximate dB/100ft at given freq).
+// dB/100ft at 1 MHz: 300Ω window line, 450Ω window line, and 600Ω
+// open-wire line (widest spacing, lowest loss).
+const LADDER_LOSS_COEFFICIENTS = { 300: 0.16, 450: 0.10, 600: 0.07 };
+function ladderLineLoss(Z0, freqMHz) {
+  const coefficient = LADDER_LOSS_COEFFICIENTS[Z0] ?? 0.10;
+  return coefficient * Math.sqrt(freqMHz);
+}
+
+// SWR at tuner input (after balun) relative to 50 ohms
+function calcSWR(Zin, Zref) {
+  const mag = Math.sqrt(
+    Math.pow(Zin.r - Zref, 2) + Math.pow(Zin.x, 2)
+  ) / Math.sqrt(
+    Math.pow(Zin.r + Zref, 2) + Math.pow(Zin.x, 2)
+  );
+  if (mag >= 1) return 999;
+  return (1 + mag) / (1 - mag);
+}
+
+// Exact total loss of the mismatched line:
+// total = 10 log10[(a^2 - |G|^2) / (a (1 - |G|^2))], a = one-way matched
+// loss power ratio, G = reflection coefficient at the load. Reduces to the
+// matched loss when the line is flat.
+function totalLineLoss(feedZ, Z0, lengthFt, freqMHz) {
+  const matchedDb = (ladderLineLoss(Z0, freqMHz) * lengthFt) / 100;
+  const reflectionPower = Math.min(
+    (Math.pow(feedZ.r - Z0, 2) + Math.pow(feedZ.x, 2)) /
+    (Math.pow(feedZ.r + Z0, 2) + Math.pow(feedZ.x, 2)),
+    0.9999);
+  const matchedRatio = Math.pow(10, matchedDb / 10);
+  const totalRatio = (matchedRatio * matchedRatio - reflectionPower) /
+    (matchedRatio * (1 - reflectionPower));
+  return 10 * Math.log10(totalRatio);
+}
+
+// Estimate tuner loss for a T-network matching from Zload to 50 ohms
+function tunerLossDb(afterBalunZ, Qu = 100) {
+  const R = Math.max(afterBalunZ.r, 0.1);
+  const X = afterBalunZ.x;
+  const R0 = 50;
+
+  const Rhigh = Math.max(R, R0);
+  const Rlow = Math.min(R, R0);
+  const Qr = Math.sqrt(Rhigh / Rlow - 1);
+  const Qx = Math.abs(X) / Rlow;
+  const Qeff = Math.sqrt(Qr * Qr + Qx * Qx);
+
+  const lossFactor = Math.pow(1 + Qeff / Qu, 1.5);
+  const lossDb = 10 * Math.log10(lossFactor);
+
+  return Math.min(lossDb, 20);
+}
+
+// ─── Main analysis function ──────────────────────────────────────────
+// feedpoints: [{band, fMHz, r, x}, ...] from the NEC2 server
+// selectedBands: array of band names that must pass (null = all bands).
+// Every band is analyzed either way; the aggregates (allPass, maxSWR, minR,
+// worstEff, lowRBands, stressBands) only consider the selected bands.
+// Each band is evaluated at its low edge, center, and high edge (fp.samples
+// from the server): SWR, loss, and efficiency are worst case across the
+// band; the displayed impedances are the band-center values.
+function analyzeConfig(feedpoints, feedLenFt, feedZ0, balunRatio,
+                       maxSwr = DEFAULT_MAX_SWR, selectedBands = null) {
+  const results = feedpoints.map(fp => {
+    const samples = fp.samples.map(s => {
+      const feedPoint = { r: s.r, x: s.x };
+      const loss = ladderLineLoss(feedZ0, s.f);
+      const balunInput = transmissionLineTransform(feedPoint, feedZ0, feedLenFt, s.f, loss);
+      const afterBalun = { r: balunInput.r / balunRatio, x: balunInput.x / balunRatio };
+      const swr = Math.min(calcSWR(afterBalun, 50), 999);
+      const lineLoss = totalLineLoss(feedPoint, feedZ0, feedLenFt, s.f);
+      const tLoss = tunerLossDb(afterBalun);
+      const totalLoss = lineLoss + tLoss;
+      const efficiency = 100 * Math.pow(10, -totalLoss / 10);
+      return { balunInput, afterBalun, swr, lineLoss, tLoss, totalLoss, efficiency };
+    });
+    const center = samples[Math.floor(samples.length / 2)];
+    const worst = samples.reduce((a, b) => (b.efficiency < a.efficiency ? b : a));
+    const swrMax = Math.max(...samples.map(s => s.swr));
+    const minR = Math.min(...samples.map(s => s.afterBalun.r));
+    const balunStress = samples.some(s =>
+      Math.hypot(s.balunInput.r, s.balunInput.x) > BALUN_STRESS_MAX_Z ||
+      s.balunInput.r < BALUN_STRESS_MIN_R);
+
+    return {
+      band: fp.band,
+      fMHz: fp.fMHz,
+      feedR: fp.r,
+      feedX: fp.x,
+      tunerR: center.afterBalun.r,
+      tunerX: center.afterBalun.x,
+      swr: swrMax,
+      swrMin: Math.min(...samples.map(s => s.swr)),
+      minR: minR,
+      balunStress: balunStress,
+      lineLossDb: worst.lineLoss,
+      tunerLossDb: worst.tLoss,
+      totalLossDb: worst.totalLoss,
+      efficiency: worst.efficiency,
+      passSWR: swrMax <= maxSwr,
+      passR: minR >= MIN_R,
+      pass: swrMax <= maxSwr && minR >= MIN_R,
+      selected: !selectedBands || selectedBands.includes(fp.band),
+    };
+  });
+
+  const considered = results.filter(r => r.selected);
+  const scope = considered.length ? considered : results;
+  const allPass = scope.every(r => r.pass);
+  const allSWR = scope.every(r => r.passSWR);
+  const allR = scope.every(r => r.passR);
+  const lowRBands = scope.filter(r => !r.passR).map(r => r.band);
+  const stressBands = scope.filter(r => r.balunStress).map(r => r.band);
+  const maxSWR = Math.max(...scope.map(r => r.swr));
+  const minR = Math.min(...scope.map(r => r.minR));
+  const avgSWR = scope.reduce((a, r) => a + Math.min(r.swr, 100), 0) / scope.length;
+  const worstEff = Math.min(...scope.map(r => r.efficiency));
+
+  return { results, allPass, allSWR, allR, lowRBands, stressBands, maxSWR, minR, avgSWR, worstEff };
+}
+
+// ─── Color helpers ───────────────────────────────────────────────────
+// Graded color below the acceptance limit, red beyond it.
+function swrColor(swr, maxSwr = DEFAULT_MAX_SWR) {
+  if (swr > maxSwr) return "#ef4444";
+  if (swr <= 3) return "#22c55e";
+  if (swr <= 5) return "#84cc16";
+  if (swr <= 8) return "#eab308";
+  return "#f97316";
+}
+
+function swrBg(swr, maxSwr = DEFAULT_MAX_SWR) {
+  if (swr > maxSwr) return "rgba(239,68,68,0.15)";
+  if (swr <= 3) return "rgba(34,197,94,0.12)";
+  if (swr <= 5) return "rgba(132,204,22,0.12)";
+  if (swr <= 8) return "rgba(234,179,8,0.12)";
+  return "rgba(249,115,22,0.12)";
+}
+
+function effColor(eff) {
+  if (eff >= 80) return "#22c55e";
+  if (eff >= 60) return "#84cc16";
+  if (eff >= 40) return "#eab308";
+  if (eff >= 25) return "#f97316";
+  return "#ef4444";
+}
+
+function effBg(eff) {
+  if (eff >= 80) return "rgba(34,197,94,0.12)";
+  if (eff >= 60) return "rgba(132,204,22,0.12)";
+  if (eff >= 40) return "rgba(234,179,8,0.12)";
+  if (eff >= 25) return "rgba(249,115,22,0.12)";
+  return "rgba(239,68,68,0.15)";
+}
+
+// ─── Components ──────────────────────────────────────────────────────
+
+function SWRBarChart({ results, title, maxSwr }) {
+  const maxVal = Math.max(15, maxSwr * 1.25);
+  const barW = 52;
+  const chartH = 200;
+  const chartW = results.length * (barW + 12) + 40;
+
+  return (
+    <div style={{ marginBottom: 28 }}>
+      {title && <div style={{
+        fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+        letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 10,
+        fontFamily: "'JetBrains Mono', monospace"
+      }}>{title}</div>}
+      <svg width="100%" viewBox={`0 0 ${chartW} ${chartH + 48}`} style={{ maxWidth: chartW }}>
+        <line
+          x1={20} x2={chartW - 10}
+          y1={chartH - (maxSwr / maxVal) * chartH}
+          y2={chartH - (maxSwr / maxVal) * chartH}
+          stroke="#ef4444" strokeWidth={1.5} strokeDasharray="6,3" opacity={0.6}
+        />
+        <text
+          x={chartW - 8} y={chartH - (maxSwr / maxVal) * chartH - 4}
+          fontSize={9} fill="#ef4444" textAnchor="end"
+          fontFamily="'JetBrains Mono', monospace"
+        >SWR {maxSwr} limit</text>
+
+        {results.map((r, i) => {
+          const clampedSWR = Math.min(r.swr, maxVal);
+          const barH = (clampedSWR / maxVal) * chartH;
+          const x = 20 + i * (barW + 12);
+          const dimmed = r.selected === false;
+          return (
+            <g key={r.band} opacity={dimmed ? 0.3 : 1}>
+              <rect
+                x={x} y={chartH - barH} width={barW} height={barH}
+                rx={4}
+                fill={swrColor(r.swr, maxSwr)}
+                opacity={0.85}
+              />
+              <text
+                x={x + barW / 2} y={chartH - barH - 6}
+                textAnchor="middle" fontSize={11} fontWeight={700}
+                fill={swrColor(r.swr, maxSwr)}
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {r.swr > 100 ? ">100" : r.swr.toFixed(1)}
+              </text>
+              <text
+                x={x + barW / 2} y={chartH + 16}
+                textAnchor="middle" fontSize={11} fontWeight={600}
+                fill="var(--text-primary, #e0e0e0)"
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {r.band}
+              </text>
+              {!r.passR && (
+                <text
+                  x={x + barW / 2} y={chartH + 30}
+                  textAnchor="middle" fontSize={8} fontWeight={700}
+                  fill="#ef4444"
+                  fontFamily="'JetBrains Mono', monospace"
+                >
+                  R={r.minR.toFixed(0)}Ω
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function EfficiencyBarChart({ results, title }) {
+  const barW = 52;
+  const chartH = 200;
+  const chartW = results.length * (barW + 12) + 40;
+
+  return (
+    <div style={{ marginBottom: 28 }}>
+      {title && <div style={{
+        fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+        letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 10,
+        fontFamily: "'JetBrains Mono', monospace"
+      }}>{title}</div>}
+      <svg width="100%" viewBox={`0 0 ${chartW} ${chartH + 40}`} style={{ maxWidth: chartW }}>
+        <line
+          x1={20} x2={chartW - 10}
+          y1={chartH - (50 / 100) * chartH}
+          y2={chartH - (50 / 100) * chartH}
+          stroke="#f97316" strokeWidth={1.5} strokeDasharray="6,3" opacity={0.6}
+        />
+        <text
+          x={chartW - 8} y={chartH - (50 / 100) * chartH - 4}
+          fontSize={9} fill="#f97316" textAnchor="end"
+          fontFamily="'JetBrains Mono', monospace"
+        >50% threshold</text>
+
+        {results.map((r, i) => {
+          const barH = (r.efficiency / 100) * chartH;
+          const x = 20 + i * (barW + 12);
+          return (
+            <g key={r.band} opacity={r.selected === false ? 0.3 : 1}>
+              <rect
+                x={x} y={0} width={barW} height={chartH}
+                rx={4}
+                fill="rgba(255,255,255,0.03)"
+              />
+              <rect
+                x={x} y={chartH - barH} width={barW} height={barH}
+                rx={4}
+                fill={effColor(r.efficiency)}
+                opacity={0.85}
+              />
+              <text
+                x={x + barW / 2} y={chartH - barH - 6}
+                textAnchor="middle" fontSize={11} fontWeight={700}
+                fill={effColor(r.efficiency)}
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {r.efficiency.toFixed(0)}%
+              </text>
+              {barH > 40 && (
+                <text
+                  x={x + barW / 2} y={chartH - barH / 2 + 4}
+                  textAnchor="middle" fontSize={8} fontWeight={600}
+                  fill="rgba(0,0,0,0.6)"
+                  fontFamily="'JetBrains Mono', monospace"
+                >
+                  {r.totalLossDb.toFixed(1)}dB
+                </text>
+              )}
+              <text
+                x={x + barW / 2} y={chartH + 16}
+                textAnchor="middle" fontSize={11} fontWeight={600}
+                fill="var(--text-primary, #e0e0e0)"
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {r.band}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function HeatmapChart({ feedpoints, feedZ0, balunRatio, setFeedLen, units, maxSwr, selectedBands }) {
+  const data = useMemo(() => {
+    const feedLens = [];
+    for (let fl = 10; fl <= 150; fl += 2) feedLens.push(fl);
+    return feedLens.map(fl => {
+      const analysis = analyzeConfig(feedpoints, fl, feedZ0, balunRatio, maxSwr, selectedBands);
+      return {
+        feedLen: fl,
+        maxSWR: analysis.maxSWR,
+        allPass: analysis.allPass,
+        results: analysis.results,
+      };
+    });
+  }, [feedpoints, feedZ0, balunRatio, maxSwr, selectedBands]);
+
+  const bandNames = feedpoints.map(fp => fp.band);
+  const cellH = 20;
+  const cellW = 60;
+  const labelW = 50;
+  const topMargin = 25;
+
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <svg
+        width="100%"
+        viewBox={`0 0 ${labelW + bandNames.length * cellW + 20} ${topMargin + data.length * cellH + 10}`}
+        style={{ maxWidth: labelW + bandNames.length * cellW + 20, fontSize: 10 }}
+      >
+        {bandNames.map((name, ci) => (
+          <text
+            key={name}
+            x={labelW + ci * cellW + cellW / 2}
+            y={topMargin - 6}
+            textAnchor="middle"
+            fontSize={10}
+            fontWeight={700}
+            opacity={data[0].results[ci].selected === false ? 0.3 : 1}
+            fill="var(--text-primary, #e0e0e0)"
+            fontFamily="'JetBrains Mono', monospace"
+          >{name}</text>
+        ))}
+
+        {data.map((row, ri) => (
+          <g key={row.feedLen}>
+            <text
+              x={labelW - 6}
+              y={topMargin + ri * cellH + cellH / 2 + 3}
+              textAnchor="end"
+              fontSize={9}
+              fill="var(--text-secondary, #aaa)"
+              fontFamily="'JetBrains Mono', monospace"
+            >{units === "m" ? (row.feedLen * M_PER_FT).toFixed(1) : `${row.feedLen}′`}</text>
+            {row.results.map((r, ci) => {
+              const colorCeiling = maxSwr * 1.5;
+              const swr = Math.min(r.swr, colorCeiling * 1.35);
+              let hue = Math.max(0, 120 - (swr / colorCeiling) * 120);
+              let sat = swr > maxSwr ? 70 : 60;
+              let light = swr > maxSwr ? 35 : 40;
+              return (
+                <g key={r.band}
+                  style={{ cursor: "pointer" }}
+                  opacity={r.selected === false ? 0.25 : 1}
+                  onClick={() => { setFeedLen(row.feedLen); }}
+                >
+                  <rect
+                    x={labelW + ci * cellW + 1}
+                    y={topMargin + ri * cellH + 1}
+                    width={cellW - 2}
+                    height={cellH - 2}
+                    rx={3}
+                    fill={`hsl(${hue}, ${sat}%, ${light}%)`}
+                    opacity={0.85}
+                  />
+                  <text
+                    x={labelW + ci * cellW + cellW / 2}
+                    y={topMargin + ri * cellH + cellH / 2 + 3}
+                    textAnchor="middle"
+                    fontSize={9}
+                    fontWeight={600}
+                    fill={swr > maxSwr ? "#fca5a5" : "#fff"}
+                    fontFamily="'JetBrains Mono', monospace"
+                  >{r.swr > 100 ? ">99" : r.swr.toFixed(1)}</text>
+                </g>
+              );
+            })}
+            {row.allPass && (
+              <text
+                x={labelW + bandNames.length * cellW + 6}
+                y={topMargin + ri * cellH + cellH / 2 + 3}
+                fontSize={11}
+              >✓</text>
+            )}
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
+// SWR vs antenna height, one line per band. Log y-axis labeled with plain
+// numbers (1, 2, 3, 5, 10 ...), never scientific notation.
+function HeightChart({ sweep, currentHeight, units, maxSwr }) {
+  const marginL = 46, marginR = 14, marginT = 14, marginB = 36;
+  const plotW = 600, plotH = 260;
+  const W = marginL + plotW + marginR;
+  const H = marginT + plotH + marginB;
+  const yTicks = [1, 2, 3, 5, 10, 20, 50, 100];
+  // Ticks are labeled in the active unit but positioned in feet (the
+  // sweep's native axis): whole metres land at fractional-foot spots.
+  const xTicks = units === "m"
+    ? [5, 10, 15, 20, 25, 30].map(m => ({ ft: m / M_PER_FT, label: m }))
+    : [10, 20, 30, 40, 50, 60, 70, 80, 90, 100].map(ft => ({ ft, label: ft }));
+  const clampSWR = swr => Math.max(1, Math.min(swr, 100));
+  const yPos = swr => marginT + plotH - (Math.log10(clampSWR(swr)) / 2) * plotH;
+  const xPos = h => marginL + ((h - 10) / 90) * plotW;
+  const bandNames = sweep.length ? sweep[0].results.map(r => r.band) : [];
+
+  return (
+    <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ maxWidth: W }}>
+      {yTicks.map(t => (
+        <g key={`y${t}`}>
+          <line x1={marginL} x2={marginL + plotW} y1={yPos(t)} y2={yPos(t)}
+            stroke="rgba(255,255,255,0.08)" strokeWidth={1} />
+          <text x={marginL - 6} y={yPos(t) + 3} textAnchor="end" fontSize={10}
+            fill="#8b949e" fontFamily="'JetBrains Mono', monospace">{t}</text>
+        </g>
+      ))}
+      {xTicks.map(t => (
+        <text key={`x${t.label}`} x={xPos(t.ft)} y={marginT + plotH + 16}
+          textAnchor="middle" fontSize={10} fill="#8b949e"
+          fontFamily="'JetBrains Mono', monospace">{t.label}</text>
+      ))}
+      <text x={marginL + plotW / 2} y={H - 4} textAnchor="middle" fontSize={10}
+        fill="#8b949e" fontFamily="'JetBrains Mono', monospace">Antenna Height ({units})</text>
+
+      {/* acceptance threshold */}
+      <line x1={marginL} x2={marginL + plotW} y1={yPos(maxSwr)} y2={yPos(maxSwr)}
+        stroke="#ef4444" strokeWidth={1.5} strokeDasharray="6,3" opacity={0.7} />
+      <text x={marginL + plotW - 4} y={yPos(maxSwr) - 5} textAnchor="end" fontSize={9}
+        fill="#ef4444" fontFamily="'JetBrains Mono', monospace">SWR {maxSwr} limit</text>
+
+      {/* current height marker */}
+      <line x1={xPos(currentHeight)} x2={xPos(currentHeight)}
+        y1={marginT} y2={marginT + plotH}
+        stroke="#38bdf8" strokeWidth={1.5} strokeDasharray="2,4" opacity={0.8} />
+
+      {bandNames.map((name, bi) => {
+        const points = sweep
+          .map(entry => `${xPos(entry.height)},${yPos(entry.results[bi].swr)}`)
+          .join(" ");
+        const dimmed = sweep[0].results[bi].selected === false;
+        return (
+          <g key={name} opacity={dimmed ? 0.2 : 1}>
+            <polyline points={points} fill="none"
+              stroke={BAND_COLORS[name] || "#ccc"} strokeWidth={1.8} opacity={0.9} />
+            {sweep.map(entry => (
+              <circle key={entry.height}
+                cx={xPos(entry.height)} cy={yPos(entry.results[bi].swr)} r={2}
+                fill={BAND_COLORS[name] || "#ccc"} />
+            ))}
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+// Full-circle azimuth gain pattern. Radial scale: 40 dB from the outer
+// ring, rings every 10 dB, labeled in plain dBi numbers.
+function AzimuthPatternChart({ pattern, color }) {
+  const size = 320, cx = 160, cy = 160, R = 128;
+  const ceiling = Math.ceil(pattern.maxGainDbi);
+  const floor = ceiling - 40;
+  const rOf = g => R * Math.max(0, (Math.min(g, ceiling) - floor) / 40);
+  const xy = (azDeg, r) => {
+    const rad = (azDeg * Math.PI) / 180;
+    return [cx + r * Math.sin(rad), cy - r * Math.cos(rad)];
+  };
+  const points = pattern.azimuth.map(p => xy(p.az, rOf(p.gain)).join(","));
+  const rings = [0, 10, 20, 30];
+
+  return (
+    <svg width="100%" viewBox={`0 0 ${size} ${size}`} style={{ maxWidth: size }}>
+      {rings.map(down => (
+        <circle key={down} cx={cx} cy={cy} r={rOf(ceiling - down)}
+          fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth={1} />
+      ))}
+      {/* wire axis (azimuth 0-180) */}
+      <line x1={cx} y1={cy - R} x2={cx} y2={cy + R}
+        stroke="rgba(255,255,255,0.25)" strokeWidth={1} strokeDasharray="4,4" />
+      <line x1={cx - R} y1={cy} x2={cx + R} y2={cy}
+        stroke="rgba(255,255,255,0.10)" strokeWidth={1} />
+      <text x={cx} y={cy - R - 4} textAnchor="middle" fontSize={9}
+        fill="#8b949e" fontFamily="'JetBrains Mono', monospace">wire axis</text>
+      <text x={cx + R + 4} y={cy + 3} fontSize={9} fill="#8b949e"
+        fontFamily="'JetBrains Mono', monospace">90°</text>
+      {rings.map(down => (
+        <text key={down} x={cx + 4} y={cy - rOf(ceiling - down) + 11}
+          fontSize={8} fill="#8b949e"
+          fontFamily="'JetBrains Mono', monospace">{ceiling - down}</text>
+      ))}
+      <polygon points={points.join(" ")}
+        fill={color} fillOpacity={0.15} stroke={color} strokeWidth={2} />
+    </svg>
+  );
+}
+
+// Half-circle elevation gain pattern: horizon left and right, zenith at top.
+function ElevationPatternChart({ pattern, color }) {
+  const width = 340, height = 195, cx = 170, cy = 168, R = 140;
+  const ceiling = Math.ceil(pattern.maxGainDbi);
+  const floor = ceiling - 40;
+  const rOf = g => R * Math.max(0, (Math.min(g, ceiling) - floor) / 40);
+  const xy = (elDeg, r) => {
+    const rad = (elDeg * Math.PI) / 180;
+    return [cx + r * Math.cos(rad), cy - r * Math.sin(rad)];
+  };
+  const points = pattern.elevation.map(p => xy(p.el, rOf(p.gain)).join(","));
+  const rings = [0, 10, 20, 30];
+  const spokes = [30, 60, 90, 120, 150];
+
+  return (
+    <svg width="100%" viewBox={`0 0 ${width} ${height}`} style={{ maxWidth: width }}>
+      {rings.map(down => {
+        const r = rOf(ceiling - down);
+        return (
+          <path key={down}
+            d={`M ${cx - r} ${cy} A ${r} ${r} 0 0 1 ${cx + r} ${cy}`}
+            fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth={1} />
+        );
+      })}
+      {spokes.map(el => {
+        const [x2, y2] = xy(el, R);
+        const [lx, ly] = xy(el, R + 10);
+        return (
+          <g key={el}>
+            <line x1={cx} y1={cy} x2={x2} y2={y2}
+              stroke="rgba(255,255,255,0.08)" strokeWidth={1} />
+            <text x={lx} y={ly + 3} textAnchor="middle" fontSize={8}
+              fill="#8b949e" fontFamily="'JetBrains Mono', monospace">
+              {el <= 90 ? el : 180 - el}°
+            </text>
+          </g>
+        );
+      })}
+      {/* ground line */}
+      <line x1={cx - R - 8} y1={cy} x2={cx + R + 8} y2={cy}
+        stroke="rgba(255,255,255,0.3)" strokeWidth={1.5} />
+      {rings.map(down => (
+        <text key={down} x={cx + rOf(ceiling - down) - 3} y={cy + 11}
+          textAnchor="end" fontSize={8} fill="#8b949e"
+          fontFamily="'JetBrains Mono', monospace">{ceiling - down}</text>
+      ))}
+      <polygon points={points.join(" ")}
+        fill={color} fillOpacity={0.15} stroke={color} strokeWidth={2} />
+    </svg>
+  );
+}
+
+function ImpedanceTable({ results, maxSwr }) {
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <table style={{
+        width: "100%", borderCollapse: "collapse", fontSize: 12,
+        fontFamily: "'JetBrains Mono', monospace",
+      }}>
+        <thead>
+          <tr style={{ borderBottom: "2px solid rgba(255,255,255,0.15)" }}>
+            {["Band", "Feedpoint (NEC2, Ω)", "After Balun (Ω)", "SWR (band)", "Line Loss", "Tuner Loss", "Total Loss", "Efficiency"].map(h => (
+              <th key={h} style={{
+                padding: "8px 10px", textAlign: "left", fontSize: 10,
+                fontWeight: 700, color: "var(--text-secondary, #999)",
+                letterSpacing: "0.05em", textTransform: "uppercase",
+              }}>{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {results.map(r => (
+            <tr key={r.band} style={{
+              borderBottom: "1px solid rgba(255,255,255,0.06)",
+              background: effBg(r.efficiency),
+              opacity: r.selected === false ? 0.4 : 1,
+            }}>
+              <td style={{ padding: "7px 10px", fontWeight: 700, color: "var(--text-primary, #e0e0e0)" }}>{r.band}</td>
+              <td style={{ padding: "7px 10px", color: "var(--text-secondary, #9aa)" }}>
+                {r.feedR.toFixed(1)} {r.feedX >= 0 ? "+" : "−"} j{Math.abs(r.feedX).toFixed(1)}
+              </td>
+              <td style={{ padding: "7px 10px", color: "var(--text-primary, #ccc)" }}>
+                <span style={{
+                  color: r.minR < MIN_R ? "#ef4444" : r.minR < 25 ? "#eab308" : "var(--text-primary, #ccc)",
+                  fontWeight: r.minR < MIN_R ? 700 : 400,
+                }}>{r.tunerR.toFixed(1)}</span>
+                {" "}{r.tunerX >= 0 ? "+" : "−"} j{Math.abs(r.tunerX).toFixed(1)}
+                {r.minR < MIN_R && <span style={{ color: "#ef4444", fontSize: 10 }}> R!</span>}
+                {r.balunStress && <span title="extreme impedance at the balun — expect heating"
+                  style={{ color: "#f97316", fontSize: 10 }}> ⚡</span>}
+              </td>
+              <td style={{
+                padding: "7px 10px", fontWeight: 700,
+                color: swrColor(r.swr, maxSwr),
+              }}>
+                {r.swr - r.swrMin > 0.05
+                  ? `${r.swrMin > 100 ? ">100" : r.swrMin.toFixed(1)}–${r.swr > 100 ? ">100" : r.swr.toFixed(1)}`
+                  : (r.swr > 100 ? ">100" : r.swr.toFixed(1))}
+                {r.pass ? " ✓" : r.passSWR ? "" : " ✗"}
+              </td>
+              <td style={{ padding: "7px 10px", color: "var(--text-primary, #ccc)" }}>
+                {r.lineLossDb.toFixed(2)} dB
+              </td>
+              <td style={{
+                padding: "7px 10px", fontWeight: 600,
+                color: r.tunerLossDb > 3 ? "#f97316" : r.tunerLossDb > 1 ? "#eab308" : "var(--text-primary, #ccc)",
+              }}>
+                {r.tunerLossDb.toFixed(2)} dB
+              </td>
+              <td style={{
+                padding: "7px 10px", fontWeight: 600,
+                color: r.totalLossDb > 4 ? "#ef4444" : r.totalLossDb > 2 ? "#f97316" : "var(--text-primary, #ccc)",
+              }}>
+                {r.totalLossDb.toFixed(2)} dB
+              </td>
+              <td style={{
+                padding: "7px 10px", fontWeight: 700,
+                color: effColor(r.efficiency),
+              }}>
+                {r.efficiency.toFixed(0)}%
+                {r.efficiency >= 80 ? "" : r.efficiency >= 50 ? " ⚠" : " ⚠⚠"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// ─── Main App ────────────────────────────────────────────────────────
+function DoubletAnalyzer() {
+  // Defaults are the ZS6BKW (G0GSF) — a documented antenna the model
+  // reproduces, so the first screen doubles as a worked example.
+  const [antLen, setAntLen] = useState(92);
+  const [feedLen, setFeedLen] = useState(40);
+  const [feedZ0, setFeedZ0] = useState(450);
+  const [balunRatio, setBalunRatio] = useState(1);
+  const [height, setHeight] = useState(40);
+  const [ground, setGround] = useState("Average");
+  const [units, setUnits] = useState("ft");
+  const [maxSwr, setMaxSwr] = useState(DEFAULT_MAX_SWR);
+  const [selectedBands, setSelectedBands] = useState(DEFAULT_REQUIRED_BANDS);
+  const [tab, setTab] = useState("explorer");
+
+  // Site limits: bound the Best Configs sweep to what the site can hold.
+  // Defaults equal the full search grid, i.e. unconstrained.
+  const [siteAntMax, setSiteAntMax] = useState(260);
+  const [siteFeedMin, setSiteFeedMin] = useState(10);
+  const [siteFeedMax, setSiteFeedMax] = useState(150);
+  const changeSiteFeedMin = ft => {
+    setSiteFeedMin(ft);
+    if (ft > siteFeedMax) setSiteFeedMax(ft);
+  };
+  const changeSiteFeedMax = ft => {
+    setSiteFeedMax(ft);
+    if (ft < siteFeedMin) setSiteFeedMin(ft);
+  };
+  const siteLimited = siteAntMax < 260 || siteFeedMin > 10 || siteFeedMax < 150;
+
+  // Keep canonical band order and never allow an empty selection.
+  const toggleBand = name => {
+    setSelectedBands(prev => {
+      if (prev.includes(name)) {
+        return prev.length > 1 ? prev.filter(b => b !== name) : prev;
+      }
+      return BAND_NAMES.filter(b => prev.includes(b) || b === name);
+    });
+  };
+
+  const debouncedAntLen = useDebounced(antLen, 250);
+  const debouncedHeight = useDebounced(height, 250);
+  // Round to 0.01 ft for cache keys and API params so metric's fractional
+  // foot values stay stable strings.
+  const antLenParam = debouncedAntLen.toFixed(2);
+  const heightParam = debouncedHeight.toFixed(2);
+
+  const switchUnits = newUnits => {
+    if (newUnits === units) return;
+    setUnits(newUnits);
+    setAntLen(snapLengthFt(antLen, newUnits, 10, 260));
+    setFeedLen(snapLengthFt(feedLen, newUnits, 10, 150));
+    setHeight(snapLengthFt(height, newUnits, 10, 100));
+  };
+
+  const [feedpoints, setFeedpoints] = useState(null);
+  const [necBusy, setNecBusy] = useState(true);
+  const [serverError, setServerError] = useState(null);
+
+  // Feedpoint impedances from NEC2 — the only server dependency of the
+  // Explorer and Heatmap tabs
+  useEffect(() => {
+    const key = `${antLenParam}|${heightParam}|${ground}`;
+    if (feedpointCache.has(key)) {
+      setFeedpoints(feedpointCache.get(key));
+      setNecBusy(false);
+      return;
+    }
+    let cancelled = false;
+    setNecBusy(true);
+    fetchJSON(`/api/feedpoint?length=${antLenParam}&height=${heightParam}&ground=${ground}`)
+      .then(data => {
+        feedpointCache.set(key, data.bands);
+        if (!cancelled) { setFeedpoints(data.bands); setServerError(null); setNecBusy(false); }
+      })
+      .catch(err => {
+        if (!cancelled) { setServerError(err.message); setNecBusy(false); }
+      });
+    return () => { cancelled = true; };
+  }, [debouncedAntLen, debouncedHeight, ground]);
+
+  // Batched height sweep (only fetched while the Height tab is open)
+  const [heightSweep, setHeightSweep] = useState(null);
+  const [sweepBusy, setSweepBusy] = useState(false);
+  useEffect(() => {
+    if (tab !== "height") return;
+    const key = `${antLenParam}|${ground}`;
+    if (heightSweepCache.has(key)) {
+      setHeightSweep(heightSweepCache.get(key));
+      return;
+    }
+    let cancelled = false;
+    setSweepBusy(true);
+    fetchJSON(`/api/height-sweep?length=${antLenParam}&ground=${ground}`)
+      .then(data => {
+        heightSweepCache.set(key, data.heights);
+        if (!cancelled) { setHeightSweep(data.heights); setServerError(null); setSweepBusy(false); }
+      })
+      .catch(err => {
+        if (!cancelled) { setServerError(err.message); setSweepBusy(false); }
+      });
+    return () => { cancelled = true; };
+  }, [tab, debouncedAntLen, ground]);
+
+  // Server-side optimizer. The sweep is expensive (a NEC2 run per antenna
+  // length), so it never fires implicitly: the user launches it with the
+  // "Find best configurations" button. Scope "all" sweeps every line
+  // impedance; otherwise the sweep is restricted server-side to the
+  // selected impedance, so the top-20 list is the true best for that line.
+  const [bestConfigs, setBestConfigs] = useState(null);
+  const [bestBusy, setBestBusy] = useState(false);
+  const [bestScopeAll, setBestScopeAll] = useState(true);
+  const [bestRunKey, setBestRunKey] = useState(null);
+  const bestAbortRef = useRef(null);
+
+  const bestQuery = useMemo(() => {
+    const bandsQuery = selectedBands.join(",");
+    const heightQ = height.toFixed(2);
+    const scope = bestScopeAll ? "all" : feedZ0;
+    const antMaxQ = siteAntMax.toFixed(1);
+    const feedMinQ = siteFeedMin.toFixed(1);
+    const feedMaxQ = siteFeedMax.toFixed(1);
+    const key = `${heightQ}|${balunRatio}|${ground}|${scope}|${maxSwr}|${bandsQuery}|${antMaxQ}|${feedMinQ}|${feedMaxQ}`;
+    const url = `/api/optimize?height=${heightQ}&balun=${balunRatio}&ground=${ground}`
+      + (bestScopeAll ? "" : `&z0=${feedZ0}`)
+      + `&maxswr=${maxSwr}&bands=${bandsQuery}`
+      + `&antmax=${antMaxQ}&feedmin=${feedMinQ}&feedmax=${feedMaxQ}`;
+    return { key, url };
+  }, [height, balunRatio, ground, bestScopeAll, feedZ0, maxSwr,
+      selectedBands, siteAntMax, siteFeedMin, siteFeedMax]);
+
+  // Sweep size and first-run estimate, shown next to the run button so the
+  // cost of the settings is visible before committing to it. The search
+  // grids step by 2 ft; NEC2 costs ~0.85 s per new antenna length.
+  const sweepEstimate = useMemo(() => {
+    const antHigh = Math.min(siteAntMax, 260);
+    const antCount = antHigh < 10 ? 0 : Math.floor((antHigh - 10) / 2) + 1;
+    const firstFeed = Math.ceil(Math.max(siteFeedMin, 10) / 2) * 2;
+    const lastFeed = Math.floor(Math.min(siteFeedMax, 150) / 2) * 2;
+    const feedCount = Math.max(0, (lastFeed - firstFeed) / 2 + 1);
+    const z0Count = bestScopeAll ? FEED_IMPEDANCES.length : 1;
+    const seconds = antCount * 0.85;
+    const timeText = seconds < 90
+      ? `≈ ${Math.max(1, Math.round(seconds / 5) * 5)} s`
+      : `≈ ${Math.round(seconds / 60)} min`;
+    return { antCount, feedCount, z0Count, timeText };
+  }, [siteAntMax, siteFeedMin, siteFeedMax, bestScopeAll]);
+
+  // If the current settings were already computed (this session), show the
+  // cached results without requiring a click — only fresh sweeps need one.
+  useEffect(() => {
+    if (tab !== "best") return;
+    if (bestConfigCache.has(bestQuery.key)) {
+      setBestConfigs(bestConfigCache.get(bestQuery.key));
+      setBestRunKey(bestQuery.key);
+    }
+  }, [tab, bestQuery]);
+
+  const bestStale = bestRunKey !== null && bestRunKey !== bestQuery.key;
+
+  const runBestConfigs = () => {
+    const { key, url } = bestQuery;
+    if (bestConfigCache.has(key)) {
+      setBestConfigs(bestConfigCache.get(key));
+      setBestRunKey(key);
+      return;
+    }
+    const controller = new AbortController();
+    bestAbortRef.current = controller;
+    setBestBusy(true);
+    fetchJSON(url, controller.signal)
+      .then(data => {
+        bestConfigCache.set(key, data.configs);
+        setBestConfigs(data.configs);
+        setBestRunKey(key);
+        setServerError(null);
+        setBestBusy(false);
+      })
+      .catch(err => {
+        if (err.name !== "AbortError") setServerError(err.message);
+        setBestBusy(false);
+      });
+  };
+
+  const cancelBestRun = () => {
+    if (bestAbortRef.current) bestAbortRef.current.abort();
+    setBestBusy(false);
+  };
+
+  // Radiation patterns (only fetched while the Patterns tab is open)
+  const [patterns, setPatterns] = useState(null);
+  const [patternBusy, setPatternBusy] = useState(false);
+  const [patternBand, setPatternBand] = useState("20m");
+  useEffect(() => {
+    if (tab !== "patterns") return;
+    const key = `${antLenParam}|${heightParam}|${ground}`;
+    if (patternCache.has(key)) {
+      setPatterns(patternCache.get(key));
+      return;
+    }
+    let cancelled = false;
+    setPatternBusy(true);
+    fetchJSON(`/api/pattern?length=${antLenParam}&height=${heightParam}&ground=${ground}`)
+      .then(data => {
+        patternCache.set(key, data.patterns);
+        if (!cancelled) { setPatterns(data.patterns); setServerError(null); setPatternBusy(false); }
+      })
+      .catch(err => {
+        if (!cancelled) { setServerError(err.message); setPatternBusy(false); }
+      });
+    return () => { cancelled = true; };
+  }, [tab, debouncedAntLen, debouncedHeight, ground]);
+
+  const analysis = useMemo(
+    () => feedpoints ? analyzeConfig(feedpoints, feedLen, feedZ0, balunRatio, maxSwr, selectedBands) : null,
+    [feedpoints, feedLen, feedZ0, balunRatio, maxSwr, selectedBands]);
+
+  const sweepAnalysis = useMemo(
+    () => heightSweep
+      ? heightSweep.map(entry => ({
+          height: entry.height,
+          results: analyzeConfig(entry.bands, feedLen, feedZ0, balunRatio, maxSwr, selectedBands).results,
+        }))
+      : null,
+    [heightSweep, feedLen, feedZ0, balunRatio, maxSwr, selectedBands]);
+
+  const cardStyle = {
+    background: "rgba(255,255,255,0.03)",
+    border: "1px solid rgba(255,255,255,0.08)",
+    borderRadius: 12,
+    padding: 20,
+    marginBottom: 16,
+  };
+
+  const labelStyle = {
+    fontSize: 10, fontWeight: 700, letterSpacing: "0.06em",
+    textTransform: "uppercase", color: "var(--text-secondary, #8b949e)",
+    display: "block", marginBottom: 6,
+    fontFamily: "'JetBrains Mono', monospace",
+  };
+
+  return (
+    <div style={{
+      fontFamily: "'IBM Plex Sans', 'Segoe UI', sans-serif",
+      color: "var(--text-primary, #e8e8e8)",
+      background: "linear-gradient(180deg, #0d1117 0%, #161b22 100%)",
+      minHeight: "100vh",
+      padding: "24px 20px",
+      maxWidth: 860,
+      margin: "0 auto",
+    }}>
+      {/* Header */}
+      <div style={{ marginBottom: 28 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{
+            fontSize: 11, fontWeight: 700, letterSpacing: "0.12em",
+            textTransform: "uppercase", color: "#f97316", marginBottom: 6,
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>⚡ W2WZ Doublet Lab</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+            {necBusy && (
+              <div style={{
+                fontSize: 11, fontWeight: 700, color: "#eab308",
+                fontFamily: "'JetBrains Mono', monospace",
+                animation: "pulse 1.2s infinite",
+              }}>● NEC2 computing…</div>
+            )}
+            <div style={{ display: "flex", gap: 2 }}>
+              {[{ id: "ft", label: "ft" }, { id: "m", label: "m" }].map(u => (
+                <button key={u.id} onClick={() => switchUnits(u.id)} style={{
+                  padding: "4px 12px", fontSize: 11, fontWeight: 700,
+                  fontFamily: "'JetBrains Mono', monospace",
+                  background: units === u.id ? "rgba(56,189,248,0.15)" : "rgba(255,255,255,0.04)",
+                  color: units === u.id ? "#38bdf8" : "var(--text-secondary, #8b949e)",
+                  border: units === u.id ? "1px solid rgba(56,189,248,0.3)" : "1px solid rgba(255,255,255,0.08)",
+                  borderRadius: u.id === "ft" ? "8px 0 0 8px" : "0 8px 8px 0",
+                  cursor: "pointer",
+                }}>{u.label}</button>
+              ))}
+            </div>
+          </div>
+        </div>
+        <h1 style={{
+          fontSize: 26, fontWeight: 800, margin: 0, lineHeight: 1.2,
+          background: "linear-gradient(135deg, #f97316, #eab308, #22c55e)",
+          WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent",
+        }}>Doublet Antenna Analyzer <span style={{ fontSize: 15 }}>NEC2</span></h1>
+        <div style={{
+          fontSize: 13, color: "var(--text-secondary, #8b949e)", marginTop: 6,
+          lineHeight: 1.5,
+        }}>
+          160m–6m • Real NEC2 Ground Modeling • Ladder Line Feed • Selectable Balun
+        </div>
+      </div>
+
+      {/* Server error banner */}
+      {serverError && (
+        <div style={{
+          ...cardStyle,
+          background: "rgba(239,68,68,0.08)",
+          border: "1px solid rgba(239,68,68,0.3)",
+          color: "#ef4444", fontSize: 13, fontWeight: 600,
+        }}>
+          ✗ Cannot reach the NEC2 backend ({serverError}).
+          <div style={{ fontWeight: 400, marginTop: 4, color: "var(--text-secondary, #8b949e)", fontSize: 12 }}>
+            Start it with: <code>python3 doublet_server.py</code> and open this page
+            via <code>http://localhost:8080/</code>
+          </div>
+        </div>
+      )}
+
+      {/* Tabs */}
+      <div style={{ display: "flex", gap: 4, marginBottom: 20 }}>
+        {[
+          { id: "explorer", label: "🔧 Explorer" },
+          { id: "best", label: "🏆 Best Configs" },
+          { id: "heatmap", label: "🗺 Heatmap" },
+          { id: "height", label: "📏 Height" },
+          { id: "patterns", label: "📡 Patterns" },
+        ].map(t => (
+          <button key={t.id} onClick={() => setTab(t.id)} style={{
+            padding: "8px 16px", fontSize: 12, fontWeight: 600,
+            background: tab === t.id ? "rgba(249,115,22,0.15)" : "rgba(255,255,255,0.03)",
+            color: tab === t.id ? "#f97316" : "var(--text-secondary, #8b949e)",
+            border: tab === t.id ? "1px solid rgba(249,115,22,0.3)" : "1px solid rgba(255,255,255,0.08)",
+            borderRadius: 8, cursor: "pointer",
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>{t.label}</button>
+        ))}
+      </div>
+
+      {/* Controls (shared) */}
+      <div style={{
+        ...cardStyle,
+        display: "grid",
+        gridTemplateColumns: "1fr 1fr",
+        gap: 16,
+      }}>
+        {tab === "best" ? (
+          <>
+            <div>
+              <label style={labelStyle}>Site Limit: Max Antenna Length</label>
+              <LengthSlider valueFt={siteAntMax} minFt={10} maxFt={260} units={units}
+                color="#f97316" onChangeFt={setSiteAntMax} />
+            </div>
+            <div>
+              <label style={labelStyle}>Site Limit: Min Feed Line</label>
+              <LengthSlider valueFt={siteFeedMin} minFt={10} maxFt={150} units={units}
+                color="#eab308" onChangeFt={changeSiteFeedMin} />
+            </div>
+            <div>
+              <label style={labelStyle}>Site Limit: Max Feed Line</label>
+              <LengthSlider valueFt={siteFeedMax} minFt={10} maxFt={150} units={units}
+                color="#eab308" onChangeFt={changeSiteFeedMax} />
+            </div>
+          </>
+        ) : (
+          <>
+            <div>
+              <label style={labelStyle}>Antenna Length</label>
+              <LengthSlider valueFt={antLen} minFt={10} maxFt={260} units={units}
+                color="#f97316" onChangeFt={setAntLen} />
+            </div>
+            <div>
+              <label style={labelStyle}>Feed Line Length</label>
+              <LengthSlider valueFt={feedLen} minFt={10} maxFt={150} units={units}
+                color="#eab308" onChangeFt={setFeedLen} />
+            </div>
+          </>
+        )}
+        <div>
+          <label style={labelStyle}>Antenna Height</label>
+          <LengthSlider valueFt={height} minFt={10} maxFt={100} units={units}
+            color="#22c55e" onChangeFt={setHeight} />
+        </div>
+        <div>
+          <label style={labelStyle}>Ground Quality</label>
+          <div style={{ display: "flex", gap: 6 }}>
+            {GROUNDS.map(g => (
+              <button key={g} onClick={() => setGround(g)} style={{
+                flex: 1, padding: "8px 0", fontSize: 12, fontWeight: 700,
+                fontFamily: "'JetBrains Mono', monospace",
+                background: ground === g ? "rgba(56,189,248,0.15)" : "rgba(255,255,255,0.04)",
+                color: ground === g ? "#38bdf8" : "var(--text-secondary, #8b949e)",
+                border: ground === g ? "1px solid rgba(56,189,248,0.3)" : "1px solid rgba(255,255,255,0.08)",
+                borderRadius: 8, cursor: "pointer",
+              }}>{g}</button>
+            ))}
+          </div>
+        </div>
+        <div>
+          <label style={labelStyle}>Feed Line Impedance</label>
+          <div style={{ display: "flex", gap: 6 }}>
+            {(tab === "best" ? ["all", ...FEED_IMPEDANCES] : FEED_IMPEDANCES).map(z => {
+              const active = z === "all"
+                ? bestScopeAll
+                : (tab === "best" ? !bestScopeAll && feedZ0 === z : feedZ0 === z);
+              return (
+                <button key={z}
+                  onClick={() => {
+                    if (z === "all") { setBestScopeAll(true); return; }
+                    setFeedZ0(z);
+                    if (tab === "best") setBestScopeAll(false);
+                  }}
+                  style={{
+                    flex: 1, padding: "8px 0", fontSize: 14, fontWeight: 700,
+                    fontFamily: "'JetBrains Mono', monospace",
+                    background: active ? "rgba(34,197,94,0.15)" : "rgba(255,255,255,0.04)",
+                    color: active ? "#22c55e" : "var(--text-secondary, #8b949e)",
+                    border: active ? "1px solid rgba(34,197,94,0.3)" : "1px solid rgba(255,255,255,0.08)",
+                    borderRadius: 8, cursor: "pointer",
+                  }}>{z === "all" ? "All" : `${z}Ω`}</button>
+              );
+            })}
+          </div>
+        </div>
+        <div>
+          <label style={labelStyle}>Balun Ratio</label>
+          <div style={{ display: "flex", gap: 4 }}>
+            {BALUN_RATIOS.map(r => (
+              <button key={r} onClick={() => setBalunRatio(r)} style={{
+                flex: 1, padding: "8px 0", fontSize: 13, fontWeight: 700,
+                fontFamily: "'JetBrains Mono', monospace",
+                background: balunRatio === r ? "rgba(168,85,247,0.15)" : "rgba(255,255,255,0.04)",
+                color: balunRatio === r ? "#a855f7" : "var(--text-secondary, #8b949e)",
+                border: balunRatio === r ? "1px solid rgba(168,85,247,0.3)" : "1px solid rgba(255,255,255,0.08)",
+                borderRadius: 8, cursor: "pointer",
+              }}>{r}:1</button>
+            ))}
+          </div>
+        </div>
+        <div>
+          <label style={labelStyle}>Max Acceptable SWR</label>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input type="range" min={1} max={30} step={0.5} value={maxSwr}
+              onChange={e => setMaxSwr(+e.target.value)}
+              style={{ flex: 1, accentColor: "#ef4444" }}
+            />
+            <span style={{
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 16, fontWeight: 700, color: "#ef4444", minWidth: 62,
+            }}>{maxSwr.toFixed(1)}:1</span>
+          </div>
+        </div>
+        <div style={{ gridColumn: "1 / -1" }}>
+          <label style={labelStyle}>Bands That Must Pass</label>
+          <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+            {BAND_NAMES.map(name => {
+              const active = selectedBands.includes(name);
+              const color = BAND_COLORS[name];
+              return (
+                <button key={name} onClick={() => toggleBand(name)} style={{
+                  flex: 1, minWidth: 52, padding: "7px 0", fontSize: 12, fontWeight: 700,
+                  fontFamily: "'JetBrains Mono', monospace",
+                  background: active ? `${color}26` : "rgba(255,255,255,0.03)",
+                  color: active ? color : "var(--text-secondary, #6b7280)",
+                  border: active ? `1px solid ${color}55` : "1px solid rgba(255,255,255,0.08)",
+                  borderRadius: 8, cursor: "pointer",
+                  opacity: active ? 1 : 0.7,
+                }}>{active ? "✓ " : ""}{name}</button>
+              );
+            })}
+          </div>
+        </div>
+        {tab === "best" && siteFeedMin < height && (
+          <div style={{
+            gridColumn: "1 / -1", fontSize: 11, color: "#eab308",
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>
+            ⚠ Min feed line ({formatLength(siteFeedMin, units)}) is shorter than
+            the antenna height ({formatLength(height, units)}) — the shortest
+            configurations may not physically reach the ground.
+          </div>
+        )}
+      </div>
+
+      {/* Waiting for first NEC2 response */}
+      {!analysis && !serverError && (
+        <div style={{ ...cardStyle, textAlign: "center", padding: 40, color: "var(--text-secondary, #8b949e)" }}>
+          Waiting for the NEC2 backend…
+        </div>
+      )}
+
+      {/* Status badge */}
+      {analysis && (
+        <div style={{
+          ...cardStyle,
+          padding: "14px 20px",
+          background: analysis.allPass ? "rgba(34,197,94,0.08)" : "rgba(239,68,68,0.08)",
+          border: analysis.allPass ? "1px solid rgba(34,197,94,0.2)" : "1px solid rgba(239,68,68,0.2)",
+        }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: analysis.allPass ? 0 : 6 }}>
+            <span style={{
+              fontSize: 14, fontWeight: 700,
+              color: analysis.allPass ? "#22c55e" : "#ef4444",
+            }}>
+              {(() => {
+                const scopeWord = selectedBands.length === BAND_NAMES.length ? "" : "SELECTED ";
+                return analysis.allPass
+                  ? `✓ ALL ${scopeWord}BANDS PASS (SWR ≤ ${maxSwr} and R ≥ ${MIN_R}Ω)`
+                  : !analysis.allSWR
+                    ? `✗ SOME ${scopeWord}BANDS EXCEED ${maxSwr}:1 SWR`
+                    : `✗ SOME ${scopeWord}BANDS HAVE LOW RESISTANCE`;
+              })()}
+            </span>
+            <div style={{
+              fontFamily: "'JetBrains Mono', monospace", fontSize: 12,
+              color: "var(--text-secondary, #8b949e)",
+            }}>
+              Max SWR: <span style={{ color: swrColor(analysis.maxSWR, maxSwr), fontWeight: 700 }}>
+                {analysis.maxSWR > 100 ? ">100" : analysis.maxSWR.toFixed(1)}:1
+              </span>
+              &nbsp;&nbsp;|&nbsp;&nbsp;
+              Min R: <span style={{ color: analysis.minR < MIN_R ? "#ef4444" : analysis.minR < 25 ? "#eab308" : "#22c55e", fontWeight: 700 }}>
+                {analysis.minR.toFixed(1)}Ω
+              </span>
+              &nbsp;&nbsp;|&nbsp;&nbsp;
+              Worst Eff: <span style={{ color: effColor(analysis.worstEff), fontWeight: 700 }}>
+                {analysis.worstEff.toFixed(0)}%
+              </span>
+            </div>
+          </div>
+          {!analysis.allR && analysis.allSWR && (
+            <div style={{
+              fontSize: 12, color: "#f97316", marginTop: 4,
+              fontFamily: "'JetBrains Mono', monospace",
+            }}>
+              ⚠ R &lt; {MIN_R}Ω on {analysis.lowRBands.join(", ")} — tuner will struggle and waste power on {analysis.lowRBands.length === 1 ? "this band" : "these bands"}
+            </div>
+          )}
+          {analysis.stressBands.length > 0 && (
+            <div style={{
+              fontSize: 12, color: "#f97316", marginTop: 4,
+              fontFamily: "'JetBrains Mono', monospace",
+            }}>
+              ⚡ Balun stress likely on {analysis.stressBands.join(", ")} — the
+              line presents |Z| &gt; {BALUN_STRESS_MAX_Z}Ω or R &lt; {BALUN_STRESS_MIN_R}Ω
+              at the balun; expect core heating at real power levels
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ─── Tab: Explorer ─── */}
+      {tab === "explorer" && analysis && (
+        <>
+          <div style={cardStyle}>
+            <SWRBarChart results={analysis.results} maxSwr={maxSwr} title={`SWR by Band at Tuner Input (after ${balunRatio}:1 balun, vs 50Ω)`} />
+          </div>
+
+          <div style={cardStyle}>
+            <EfficiencyBarChart results={analysis.results} title="Estimated Power Delivered to Antenna (line + tuner loss)" />
+          </div>
+
+          <div style={cardStyle}>
+            <div style={{
+              fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+              letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 12,
+              fontFamily: "'JetBrains Mono', monospace"
+            }}>Impedance Detail</div>
+            <ImpedanceTable results={analysis.results} maxSwr={maxSwr} />
+          </div>
+
+          <div style={{
+            ...cardStyle, fontSize: 12, lineHeight: 1.7,
+            color: "var(--text-secondary, #8b949e)",
+          }}>
+            <strong style={{ color: "var(--text-primary, #e0e0e0)" }}>How to read this:</strong> "Feedpoint"
+            is the NEC2-computed impedance at the antenna, including height and real-ground effects.
+            "After Balun" is the impedance the tuner sees. Every band is evaluated at its low edge,
+            center, and high edge: the SWR column shows the in-band range, and loss/efficiency are
+            worst case, so a ✓ means the whole band works — not just one spot frequency. SWR alone
+            doesn't tell the full story — a low R (under ~15Ω) forces the tuner into a high-Q match
+            that wastes power as heat, and a ⚡ marks bands where the impedance at the balun is
+            extreme enough (|Z| &gt; {BALUN_STRESS_MAX_Z}Ω or R &lt; {BALUN_STRESS_MIN_R}Ω) to
+            heat a real balun even when the tuner finds a match.
+            "Tuner Loss" estimates this penalty assuming a T-network with Q<sub>u</sub>≈100
+            (conservative for typical automatic tuners). "Efficiency" is the estimated percentage of transmitter
+            power that reaches the antenna after both line loss and tuner loss.
+          </div>
+        </>
+      )}
+
+      {/* ─── Tab: Best Configs ─── */}
+      {tab === "best" && (
+        <div style={cardStyle}>
+          <div style={{
+            fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+            letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 14,
+            fontFamily: "'JetBrains Mono', monospace"
+          }}>Top Configurations — {balunRatio}:1 Balun at {formatLength(height, units)}, {ground} Ground,
+          {bestScopeAll ? " any line impedance" : ` ${feedZ0}Ω line`}
+          {siteLimited && ` — antenna ≤ ${formatLength(siteAntMax, units)}, feed ${formatLength(siteFeedMin, units)}–${formatLength(siteFeedMax, units)}`}
+          {" "}(SWR ≤ {maxSwr} and R ≥ {MIN_R}Ω, ranked by efficiency)</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
+            <button onClick={runBestConfigs} disabled={bestBusy} style={{
+              padding: "9px 18px", fontSize: 13, fontWeight: 700,
+              fontFamily: "'JetBrains Mono', monospace",
+              background: bestBusy ? "rgba(255,255,255,0.04)" : "rgba(249,115,22,0.15)",
+              color: bestBusy ? "var(--text-secondary, #8b949e)" : "#f97316",
+              border: bestBusy ? "1px solid rgba(255,255,255,0.08)" : "1px solid rgba(249,115,22,0.35)",
+              borderRadius: 8, cursor: bestBusy ? "default" : "pointer",
+            }}>{bestBusy ? "● Sweeping with NEC2…" : "🔍 Find best configurations"}</button>
+            {bestBusy && (
+              <button onClick={cancelBestRun} style={{
+                padding: "9px 14px", fontSize: 12, fontWeight: 700,
+                fontFamily: "'JetBrains Mono', monospace",
+                background: "rgba(255,255,255,0.04)", color: "var(--text-secondary, #8b949e)",
+                border: "1px solid rgba(255,255,255,0.08)", borderRadius: 8, cursor: "pointer",
+              }}>Cancel</button>
+            )}
+            <span style={{ fontSize: 11, color: "var(--text-secondary, #777)" }}>
+              will model {sweepEstimate.antCount} antenna lengths × {sweepEstimate.feedCount} feed
+              lengths × {sweepEstimate.z0Count} line impedance{sweepEstimate.z0Count > 1 ? "s" : ""} —
+              first run {sweepEstimate.timeText}; repeat runs with the same settings are instant
+            </span>
+          </div>
+          {bestStale && !bestBusy && (
+            <div style={{
+              fontSize: 12, color: "#eab308", marginBottom: 12,
+              fontFamily: "'JetBrains Mono', monospace",
+            }}>
+              ⚠ Settings changed — the results below are for the previous settings. Run again to update.
+            </div>
+          )}
+          {bestBusy ? (
+            <div style={{ color: "#eab308", padding: 20, fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}>
+              ● Sweeping antenna and feed line lengths with NEC2 — the rest of the app stays usable while this runs…
+            </div>
+          ) : !bestConfigs ? (
+            <div style={{ color: "var(--text-secondary, #8b949e)", padding: 20, fontSize: 13, lineHeight: 1.7 }}>
+              Set the site limits above (max antenna span, feed line range), choose
+              which bands must pass and the max acceptable SWR, then press
+              <strong style={{ color: "#f97316" }}> Find best configurations</strong>.
+              Nothing runs until you do.
+            </div>
+          ) : bestConfigs.length === 0 ? (
+            <div style={{ color: "#ef4444", padding: 20 }}>
+              No configurations found with the selected bands passing.
+              Try relaxing the site limits or max SWR, or a different
+              line impedance, balun, height, or ground.
+            </div>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{
+                width: "100%", borderCollapse: "collapse", fontSize: 11,
+                fontFamily: "'JetBrains Mono', monospace",
+              }}>
+                <thead>
+                  <tr style={{ borderBottom: "2px solid rgba(255,255,255,0.15)" }}>
+                    {["#", "Ant", "Feed", "Z₀", "Max SWR", "Worst Eff", "Bands SWR"].map(h => (
+                      <th key={h} style={{
+                        padding: "7px 8px", textAlign: "left", fontSize: 9,
+                        fontWeight: 700, color: "var(--text-secondary, #999)",
+                        letterSpacing: "0.05em", textTransform: "uppercase",
+                      }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {bestConfigs.map((cfg, i) => (
+                    <tr key={i}
+                      style={{
+                        borderBottom: "1px solid rgba(255,255,255,0.06)",
+                        cursor: "pointer",
+                        background: (antLen === cfg.antLen && feedLen === cfg.feedLen && feedZ0 === cfg.z0)
+                          ? "rgba(249,115,22,0.1)" : "transparent",
+                      }}
+                      onClick={() => {
+                        setAntLen(cfg.antLen);
+                        setFeedLen(cfg.feedLen);
+                        setFeedZ0(cfg.z0);
+                        setTab("explorer");
+                      }}
+                    >
+                      <td style={{ padding: "6px 8px", color: "#f97316", fontWeight: 700 }}>{i + 1}</td>
+                      <td style={{ padding: "6px 8px" }}>{formatLength(cfg.antLen, units)}</td>
+                      <td style={{ padding: "6px 8px" }}>{formatLength(cfg.feedLen, units)}</td>
+                      <td style={{ padding: "6px 8px" }}>{cfg.z0}Ω</td>
+                      <td style={{ padding: "6px 8px", color: swrColor(cfg.maxSWR, maxSwr), fontWeight: 700 }}>
+                        {cfg.maxSWR.toFixed(1)}:1
+                      </td>
+                      <td style={{ padding: "6px 8px", color: effColor(cfg.worstEff), fontWeight: 700 }}>
+                        {cfg.worstEff.toFixed(0)}%
+                      </td>
+                      <td style={{ padding: "6px 8px" }}>
+                        {cfg.bands.map(b => (
+                          <span key={b.band} style={{
+                            display: "inline-block", padding: "1px 5px", marginRight: 3,
+                            borderRadius: 4, fontSize: 9,
+                            background: swrBg(b.swr, maxSwr), color: swrColor(b.swr, maxSwr),
+                            opacity: selectedBands.includes(b.band) ? 1 : 0.35,
+                          }}>
+                            {b.band}:{b.swr.toFixed(1)}
+                          </span>
+                        ))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div style={{
+            marginTop: 12, fontSize: 11, color: "var(--text-secondary, #777)",
+            fontStyle: "italic",
+          }}>
+            Computed server-side with NEC2 at the current height, balun, and ground —
+            {bestScopeAll
+              ? " sweeping all three line impedances (the Z₀ column shows each row's line)."
+              : ` restricted to ${feedZ0}Ω line.`}
+            {selectedBands.length < BAND_NAMES.length &&
+              ` Only ${selectedBands.join(", ")} must pass; dimmed chips are informational.`}
+            {" "}Click any row to load that configuration in the Explorer tab.
+          </div>
+        </div>
+      )}
+
+      {/* ─── Tab: Heatmap ─── */}
+      {tab === "heatmap" && analysis && (
+        <div style={cardStyle}>
+          <div style={{
+            fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+            letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 4,
+            fontFamily: "'JetBrains Mono', monospace"
+          }}>
+            SWR Heatmap — {formatLength(antLen, units)} Antenna at {formatLength(height, units)} / {feedZ0}Ω Line / {balunRatio}:1 Balun
+          </div>
+          <div style={{
+            fontSize: 11, color: "var(--text-secondary, #777)", marginBottom: 14,
+          }}>
+            Rows = feed line length ({units}). Green = low SWR, red = high SWR. Click a row to select. ✓ = all bands pass.
+          </div>
+          <HeatmapChart
+            feedpoints={feedpoints}
+            feedZ0={feedZ0}
+            balunRatio={balunRatio}
+            setFeedLen={setFeedLen}
+            units={units}
+            maxSwr={maxSwr}
+            selectedBands={selectedBands}
+          />
+          <div style={{ marginTop: 10, display: "flex", gap: 12, fontSize: 10, color: "#999" }}>
+            <span>🟢 low SWR</span>
+            <span>🟡 marginal</span>
+            <span>🔴 SWR &gt; {maxSwr}</span>
+          </div>
+        </div>
+      )}
+
+      {/* ─── Tab: Height ─── */}
+      {tab === "height" && (
+        <div style={cardStyle}>
+          <div style={{
+            fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+            letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 4,
+            fontFamily: "'JetBrains Mono', monospace"
+          }}>
+            SWR vs Antenna Height — {formatLength(antLen, units)} Antenna / {formatLength(feedLen, units)} {feedZ0}Ω Line / {balunRatio}:1 Balun
+          </div>
+          <div style={{
+            fontSize: 11, color: "var(--text-secondary, #777)", marginBottom: 14,
+          }}>
+            NEC2 modeled every 5 ft (1.5 m) from {formatLength(10, units)} to {formatLength(100, units)} over {ground.toLowerCase()} ground.
+            Dotted blue line = current height ({formatLength(height, units)}). Log scale.
+          </div>
+          {sweepBusy || !sweepAnalysis ? (
+            <div style={{ color: "#eab308", padding: 20, fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}>
+              ● Running NEC2 height sweep — a few seconds on first run…
+            </div>
+          ) : (
+            <>
+              <HeightChart sweep={sweepAnalysis} currentHeight={height} units={units} maxSwr={maxSwr} />
+              <div style={{ marginTop: 10, display: "flex", gap: 14, flexWrap: "wrap" }}>
+                {sweepAnalysis[0].results.map(r => (
+                  <span key={r.band} style={{
+                    fontSize: 11, fontWeight: 700, color: BAND_COLORS[r.band] || "#ccc",
+                    fontFamily: "'JetBrains Mono', monospace",
+                  }}>— {r.band}</span>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ─── Tab: Patterns ─── */}
+      {tab === "patterns" && (
+        <div style={cardStyle}>
+          <div style={{
+            fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+            letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 4,
+            fontFamily: "'JetBrains Mono', monospace"
+          }}>
+            Radiation Patterns — {formatLength(antLen, units)} Antenna at {formatLength(height, units)}, {ground} Ground
+          </div>
+          <div style={{
+            fontSize: 11, color: "var(--text-secondary, #777)", marginBottom: 14,
+          }}>
+            NEC2 far-field total gain (dBi). Rings every 10 dB. Patterns depend on
+            antenna length, height, and ground only — not on the feed line or balun.
+          </div>
+          {patternBusy || !patterns ? (
+            <div style={{ color: "#eab308", padding: 20, fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}>
+              ● Computing NEC2 radiation patterns…
+            </div>
+          ) : (() => {
+            const selected = patterns.find(p => p.band === patternBand) || patterns[0];
+            const bandColor = BAND_COLORS[selected.band] || "#22c55e";
+            return (
+              <>
+                <div style={{ display: "flex", gap: 4, marginBottom: 16 }}>
+                  {patterns.map(p => (
+                    <button key={p.band} onClick={() => setPatternBand(p.band)} style={{
+                      flex: 1, padding: "7px 0", fontSize: 12, fontWeight: 700,
+                      fontFamily: "'JetBrains Mono', monospace",
+                      background: patternBand === p.band ? "rgba(34,197,94,0.15)" : "rgba(255,255,255,0.04)",
+                      color: patternBand === p.band ? (BAND_COLORS[p.band] || "#22c55e") : "var(--text-secondary, #8b949e)",
+                      border: patternBand === p.band ? `1px solid ${BAND_COLORS[p.band] || "#22c55e"}55` : "1px solid rgba(255,255,255,0.08)",
+                      borderRadius: 8, cursor: "pointer",
+                    }}>{p.band}</button>
+                  ))}
+                </div>
+                <div style={{
+                  fontSize: 12, marginBottom: 16,
+                  fontFamily: "'JetBrains Mono', monospace",
+                  color: "var(--text-secondary, #8b949e)",
+                }}>
+                  Max gain <span style={{ color: bandColor, fontWeight: 700 }}>
+                    {selected.maxGainDbi.toFixed(1)} dBi</span> at
+                  {" "}<span style={{ color: bandColor, fontWeight: 700 }}>
+                    {selected.takeoffElDeg.toFixed(0)}°</span> elevation
+                  {selected.takeoffElDeg >= 85 && " (NVIS — straight up)"}
+                  , azimuth {selected.elCutAzDeg.toFixed(0)}° from the wire axis
+                </div>
+                <div style={{ display: "flex", gap: 20, flexWrap: "wrap", alignItems: "flex-start" }}>
+                  <div style={{ flex: "1 1 300px", maxWidth: 360 }}>
+                    <div style={{
+                      fontSize: 11, fontWeight: 600, marginBottom: 6,
+                      color: "var(--text-secondary, #8b949e)",
+                      fontFamily: "'JetBrains Mono', monospace",
+                      textTransform: "uppercase", letterSpacing: "0.04em",
+                    }}>Azimuth — at {selected.azCutElDeg.toFixed(0)}° elevation</div>
+                    <AzimuthPatternChart pattern={selected} color={bandColor} />
+                  </div>
+                  <div style={{ flex: "1 1 320px", maxWidth: 380 }}>
+                    <div style={{
+                      fontSize: 11, fontWeight: 600, marginBottom: 6,
+                      color: "var(--text-secondary, #8b949e)",
+                      fontFamily: "'JetBrains Mono', monospace",
+                      textTransform: "uppercase", letterSpacing: "0.04em",
+                    }}>Elevation — through pattern maximum</div>
+                    <ElevationPatternChart pattern={selected} color={bandColor} />
+                    <div style={{
+                      fontSize: 10, color: "var(--text-secondary, #777)", marginTop: 4,
+                    }}>
+                      Right horizon = azimuth {selected.elCutAzDeg.toFixed(0)}°,
+                      left = {((selected.elCutAzDeg + 180) % 360).toFixed(0)}°. Top = zenith.
+                    </div>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* Footer note */}
+      <div style={{
+        marginTop: 20, padding: "14px 18px", fontSize: 11, lineHeight: 1.6,
+        color: "var(--text-secondary, #666)",
+        background: "rgba(255,255,255,0.02)",
+        border: "1px solid rgba(255,255,255,0.05)",
+        borderRadius: 10,
+        fontFamily: "'JetBrains Mono', monospace",
+      }}>
+        <strong style={{ color: "var(--text-primary, #bbb)" }}>Notes:</strong> Feedpoint
+        impedances are computed by NEC2 (nec2c) on the local Python server: a center-fed
+        wire at your chosen height over Sommerfeld-Norton real ground (poor εr=5 σ=0.001,
+        average εr=13 σ=0.005, good εr=20 σ=0.03). Results are cached, so revisiting a
+        geometry is instant. The ladder line transformation, balun, SWR, and T-network
+        tuner loss (Q<sub>u</sub>=100) are computed in the browser. Feed line lengths are
+        physical: the line model applies a velocity factor of 0.80 (300Ω twinlead),
+        0.91 (450Ω window line), or 0.97 (600Ω open-wire). Efficiency combines the
+        exact mismatched-line loss and estimated tuner loss; it does not include
+        balun insertion loss. The startup configuration is the ZS6BKW / G0GSF
+        multiband doublet (92 ft doublet, 40 ft of 450Ω window line, 1:1 balun,
+        40 ft up) — a published design whose sub-2:1 bands (40/20/17/12m, with 10m
+        close) this model reproduces at the band centers; the table's SWR ranges
+        run higher because they are worst-case across each whole band. The startup
+        "must pass" selection matches those rated bands; the other bands stay
+        visible (dimmed) for reference. If the first screen doesn't show that
+        signature, something is wrong.
+      </div>
+    </div>
+  );
+}
+
+
+ReactDOM.createRoot(document.getElementById("root")).render(<DoubletAnalyzer />);
+</script>
+</body>
+</html>

@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Doublet Antenna Analyzer</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.9/babel.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0d1117; color: #e8e8e8; }
+  input[type="range"] { height: 6px; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: #333; border-radius: 3px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useMemo } = React;
+
+// ─── Constants ───────────────────────────────────────────────────────
+const C = 299792458; // speed of light m/s
+const BANDS = [
+  { name: "40m", fMHz: 7.15,   fLow: 7.0,   fHigh: 7.3 },
+  { name: "30m", fMHz: 10.125, fLow: 10.1,   fHigh: 10.15 },
+  { name: "20m", fMHz: 14.175, fLow: 14.0,   fHigh: 14.35 },
+  { name: "17m", fMHz: 18.118, fLow: 18.068, fHigh: 18.168 },
+  { name: "15m", fMHz: 21.225, fLow: 21.0,   fHigh: 21.45 },
+  { name: "12m", fMHz: 24.94,  fLow: 24.89,  fHigh: 24.99 },
+  { name: "10m", fMHz: 28.85,  fLow: 28.0,   fHigh: 29.7 },
+];
+
+const FEED_IMPEDANCES = [300, 450];
+const BALUN_RATIOS = [1, 2, 4, 6, 9];
+const MIN_R = 15; // minimum resistance (Ω) for reliable tuner operation
+
+// ─── Antenna Modeling ────────────────────────────────────────────────
+// Approximate doublet feed-point impedance using sinusoidal current distribution
+function doubletFeedZ(lengthFt, freqMHz) {
+  const lengthM = lengthFt * 0.3048;
+  const lambda = C / (freqMHz * 1e6);
+  const kL = (2 * Math.PI * lengthM) / lambda; // total electrical length
+  const halfKL = kL / 2;
+
+  // Approximate R and X for a center-fed dipole of arbitrary length
+  // Using simplified model based on input impedance of a center-fed wire
+  const sinHL = Math.sin(halfKL);
+  const cosHL = Math.cos(halfKL);
+  const tanHL = sinHL / cosHL;
+
+  // Radiation resistance approximation
+  let Rr;
+  if (halfKL < 0.01) {
+    Rr = 20 * kL * kL; // short dipole
+  } else {
+    // Improved approximation using numerical integration of radiation pattern
+    const n = 200;
+    let sum = 0;
+    for (let i = 1; i <= n; i++) {
+      const theta = (Math.PI * i) / (n + 1);
+      const sinTheta = Math.sin(theta);
+      const cosTheta = Math.cos(theta);
+      const num = Math.cos(halfKL * cosTheta) - Math.cos(halfKL);
+      const pattern = sinTheta === 0 ? 0 : num / sinTheta;
+      sum += pattern * pattern * Math.sin(theta) * (Math.PI / (n + 1));
+    }
+    Rr = (60 * sum) / (sinHL * sinHL + 1e-10);
+  }
+
+  // Reactance: approximate using transmission line model
+  // For a center-fed dipole, X ≈ Rr / tan(kL/2) behavior near resonances
+  // More accurate: use the Hallén/King approximation
+  const a = 0.001; // wire radius in meters (approx #14 AWG)
+  const Omega = 2 * Math.log(lengthM / (2 * a)); // thickness factor ~10-12
+  const Za = 60 * Omega; // characteristic impedance of antenna as transmission line
+
+  let Xin;
+  if (Math.abs(sinHL) < 0.02) {
+    // Near full-wave multiples - high impedance
+    Xin = -Za / (tanHL + 1e-10);
+  } else {
+    Xin = -Za * cosHL / sinHL;
+    // Add radiation damping correction
+    Xin = Xin + Rr * cosHL / (sinHL + 1e-10) * 0.1;
+  }
+
+  // Clamp to reasonable values
+  Rr = Math.max(1, Math.min(Rr, 10000));
+  Xin = Math.max(-5000, Math.min(Xin, 5000));
+
+  return { r: Rr, x: Xin };
+}
+
+// Transmission line impedance transformation
+function transmissionLineTransform(Zload, Z0, lengthFt, freqMHz, lossDb100ft) {
+  const lengthM = lengthFt * 0.3048;
+  const lambda = C / (freqMHz * 1e6);
+  const beta = (2 * Math.PI) / lambda;
+  const betaL = beta * lengthM;
+
+  // Attenuation
+  const alphaPerFt = (lossDb100ft / 100) * (Math.log(10) / 20); // Np/ft
+  const alphaL = alphaPerFt * lengthFt;
+
+  // Complex propagation
+  const gamma_real = alphaL;
+  const gamma_imag = betaL;
+
+  // tanh(gamma * l) = (tanh(alpha*l) + j*tan(beta*l)) / (1 + j*tanh(alpha*l)*tan(beta*l))
+  const tanhA = Math.tanh(gamma_real);
+  const tanB = Math.tan(gamma_imag);
+
+  // Complex division for tanh(gamma*l)
+  const denom_r = 1 - tanhA * tanB * 0; // Real: 1
+  const denom_i = tanhA * tanB;           // Imag: tanhA * tanB
+  // Actually: tanh(a+jb) = (sinh(2a) + j*sin(2b)) / (cosh(2a) + cos(2b))
+  const sinh2a = Math.sinh(2 * gamma_real);
+  const sin2b = Math.sin(2 * gamma_imag);
+  const cosh2a = Math.cosh(2 * gamma_real);
+  const cos2b = Math.cos(2 * gamma_imag);
+  const denom = cosh2a + cos2b;
+  const tanhG_r = sinh2a / denom;
+  const tanhG_i = sin2b / denom;
+
+  // Zin = Z0 * (ZL + Z0*tanh) / (Z0 + ZL*tanh)
+  // ZL = Rload + jXload
+  const Rl = Zload.r;
+  const Xl = Zload.x;
+
+  // Numerator: ZL + Z0 * tanh(gamma*l)
+  const num_r = Rl + Z0 * tanhG_r;
+  const num_i = Xl + Z0 * tanhG_i;
+
+  // Denominator: Z0 + ZL * tanh(gamma*l)
+  const den_r = Z0 + Rl * tanhG_r - Xl * tanhG_i;
+  const den_i = Rl * tanhG_i + Xl * tanhG_r;
+
+  // Complex division: (num / den) * Z0
+  const denMag2 = den_r * den_r + den_i * den_i;
+  if (denMag2 < 1e-10) return { r: 10000, x: 0 };
+
+  const zin_r = Z0 * (num_r * den_r + num_i * den_i) / denMag2;
+  const zin_i = Z0 * (num_i * den_r - num_r * den_i) / denMag2;
+
+  return { r: zin_r, x: zin_i };
+}
+
+// Loss for ladder line (approximate dB/100ft at given freq)
+function ladderLineLoss(Z0, freqMHz) {
+  // Approximate matched-line loss for ladder line
+  if (Z0 === 300) {
+    // 300-ohm window line: ~0.5 dB/100ft at 10 MHz, scales with sqrt(f)
+    return 0.16 * Math.sqrt(freqMHz);
+  } else {
+    // 450-ohm ladder line: ~0.3 dB/100ft at 10 MHz
+    return 0.10 * Math.sqrt(freqMHz);
+  }
+}
+
+// SWR at tuner input (after balun) relative to 50 ohms
+function calcSWR(Zin, Zref) {
+  const mag = Math.sqrt(
+    Math.pow(Zin.r - Zref, 2) + Math.pow(Zin.x, 2)
+  ) / Math.sqrt(
+    Math.pow(Zin.r + Zref, 2) + Math.pow(Zin.x, 2)
+  );
+  if (mag >= 1) return 999;
+  return (1 + mag) / (1 - mag);
+}
+
+// Total line loss including mismatch
+function totalLineLoss(feedZ, Z0, lengthFt, freqMHz) {
+  const matchedLoss = ladderLineLoss(Z0, freqMHz);
+  const totalMatchedLossDb = (matchedLoss * lengthFt) / 100;
+  // SWR on the line
+  const magR = Math.sqrt(
+    Math.pow(feedZ.r - Z0, 2) + Math.pow(feedZ.x, 2)
+  ) / Math.sqrt(
+    Math.pow(feedZ.r + Z0, 2) + Math.pow(feedZ.x, 2)
+  );
+  const lineSWR = magR >= 1 ? 999 : (1 + magR) / (1 - magR);
+  // Additional loss due to SWR (approximate)
+  const additionalLoss = totalMatchedLossDb * (lineSWR - 1) * 0.05;
+  return totalMatchedLossDb + additionalLoss;
+}
+
+// Estimate tuner loss for a T-network matching from Zload to 50 ohms
+// Qu = unloaded Q of tuner components (inductor dominates)
+// MFJ-993B: relay-switched T-network, Qu ~ 100 is conservative
+function tunerLossDb(afterBalunZ, Qu = 100) {
+  const R = Math.max(afterBalunZ.r, 0.1);
+  const X = afterBalunZ.x;
+  const R0 = 50;
+
+  // Loaded Q for resistance transformation (L-network minimum Q)
+  const Rhigh = Math.max(R, R0);
+  const Rlow = Math.min(R, R0);
+  const Qr = Math.sqrt(Rhigh / Rlow - 1);
+
+  // Additional Q burden from reactance cancellation
+  const Qx = Math.abs(X) / Rlow;
+
+  // Effective loaded Q (RSS combination)
+  const Qeff = Math.sqrt(Qr * Qr + Qx * Qx);
+
+  // T-network has ~2x the loss of an L-network (two L-sections)
+  // Each section loss factor: (1 + Q/Qu)
+  // Conservative: use 1.5x factor (T-network isn't always worst-case)
+  const lossFactor = Math.pow(1 + Qeff / Qu, 1.5);
+  const lossDb = 10 * Math.log10(lossFactor);
+
+  return Math.min(lossDb, 20); // cap at 20 dB (99% loss)
+}
+
+// ─── Main analysis function ──────────────────────────────────────────
+function analyzeConfig(antLenFt, feedLenFt, feedZ0, balunRatio) {
+  const results = BANDS.map(band => {
+    const feedPoint = doubletFeedZ(antLenFt, band.fMHz);
+    const loss = ladderLineLoss(feedZ0, band.fMHz);
+    const tunerInput = transmissionLineTransform(feedPoint, feedZ0, feedLenFt, band.fMHz, loss);
+
+    // After balun: impedance divided by balun ratio
+    const afterBalun = { r: tunerInput.r / balunRatio, x: tunerInput.x / balunRatio };
+    const swr = calcSWR(afterBalun, 50);
+    const lineLoss = totalLineLoss(feedPoint, feedZ0, feedLenFt, band.fMHz);
+
+    // Tuner loss estimate
+    const tLoss = tunerLossDb(afterBalun);
+
+    // Total system loss and efficiency
+    const totalLoss = lineLoss + tLoss;
+    const efficiency = 100 * Math.pow(10, -totalLoss / 10);
+
+    return {
+      band: band.name,
+      fMHz: band.fMHz,
+      feedR: feedPoint.r,
+      feedX: feedPoint.x,
+      tunerR: afterBalun.r,
+      tunerX: afterBalun.x,
+      swr: Math.min(swr, 999),
+      lineLossDb: lineLoss,
+      tunerLossDb: tLoss,
+      totalLossDb: totalLoss,
+      efficiency: efficiency,
+      passSWR: swr <= 10,
+      passR: afterBalun.r >= MIN_R,
+      pass: swr <= 10 && afterBalun.r >= MIN_R,
+    };
+  });
+
+  const allPass = results.every(r => r.pass);
+  const allSWR = results.every(r => r.passSWR);
+  const allR = results.every(r => r.passR);
+  const lowRBands = results.filter(r => !r.passR).map(r => r.band);
+  const maxSWR = Math.max(...results.map(r => r.swr));
+  const minR = Math.min(...results.map(r => r.tunerR));
+  const avgSWR = results.reduce((a, r) => a + Math.min(r.swr, 100), 0) / results.length;
+  const worstEff = Math.min(...results.map(r => r.efficiency));
+
+  return { results, allPass, allSWR, allR, lowRBands, maxSWR, minR, avgSWR, worstEff };
+}
+
+// ─── Sweep to find best configurations ───────────────────────────────
+function findBestConfigs(balunRatio) {
+  const configs = [];
+  for (const z0 of FEED_IMPEDANCES) {
+    for (let antLen = 30; antLen <= 110; antLen += 2) {
+      for (let feedLen = 20; feedLen <= 120; feedLen += 2) {
+        const analysis = analyzeConfig(antLen, feedLen, z0, balunRatio);
+        if (analysis.allPass) {
+          configs.push({
+            antLen, feedLen, z0,
+            maxSWR: analysis.maxSWR,
+            avgSWR: analysis.avgSWR,
+            worstEff: analysis.worstEff,
+            results: analysis.results,
+          });
+        }
+      }
+    }
+  }
+  configs.sort((a, b) => b.worstEff - a.worstEff); // best efficiency first
+  return configs.slice(0, 20);
+}
+
+// ─── Color helpers ───────────────────────────────────────────────────
+function swrColor(swr) {
+  if (swr <= 3) return "#22c55e";
+  if (swr <= 5) return "#84cc16";
+  if (swr <= 8) return "#eab308";
+  if (swr <= 10) return "#f97316";
+  return "#ef4444";
+}
+
+function swrBg(swr) {
+  if (swr <= 3) return "rgba(34,197,94,0.12)";
+  if (swr <= 5) return "rgba(132,204,22,0.12)";
+  if (swr <= 8) return "rgba(234,179,8,0.12)";
+  if (swr <= 10) return "rgba(249,115,22,0.12)";
+  return "rgba(239,68,68,0.15)";
+}
+
+function effColor(eff) {
+  if (eff >= 80) return "#22c55e";
+  if (eff >= 60) return "#84cc16";
+  if (eff >= 40) return "#eab308";
+  if (eff >= 25) return "#f97316";
+  return "#ef4444";
+}
+
+function effBg(eff) {
+  if (eff >= 80) return "rgba(34,197,94,0.12)";
+  if (eff >= 60) return "rgba(132,204,22,0.12)";
+  if (eff >= 40) return "rgba(234,179,8,0.12)";
+  if (eff >= 25) return "rgba(249,115,22,0.12)";
+  return "rgba(239,68,68,0.15)";
+}
+
+// ─── Components ──────────────────────────────────────────────────────
+
+function SWRBarChart({ results, title }) {
+  const maxVal = 15;
+  const barW = 52;
+  const chartH = 200;
+  const chartW = results.length * (barW + 12) + 40;
+
+  return (
+    <div style={{ marginBottom: 28 }}>
+      {title && <div style={{
+        fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+        letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 10,
+        fontFamily: "'JetBrains Mono', monospace"
+      }}>{title}</div>}
+      <svg width="100%" viewBox={`0 0 ${chartW} ${chartH + 48}`} style={{ maxWidth: chartW }}>
+        {/* Threshold line at SWR 10 */}
+        <line
+          x1={20} x2={chartW - 10}
+          y1={chartH - (10 / maxVal) * chartH}
+          y2={chartH - (10 / maxVal) * chartH}
+          stroke="#ef4444" strokeWidth={1.5} strokeDasharray="6,3" opacity={0.6}
+        />
+        <text
+          x={chartW - 8} y={chartH - (10 / maxVal) * chartH - 4}
+          fontSize={9} fill="#ef4444" textAnchor="end"
+          fontFamily="'JetBrains Mono', monospace"
+        >SWR 10 limit</text>
+
+        {results.map((r, i) => {
+          const clampedSWR = Math.min(r.swr, maxVal);
+          const barH = (clampedSWR / maxVal) * chartH;
+          const x = 20 + i * (barW + 12);
+          return (
+            <g key={r.band}>
+              <rect
+                x={x} y={chartH - barH} width={barW} height={barH}
+                rx={4}
+                fill={swrColor(r.swr)}
+                opacity={0.85}
+              />
+              <text
+                x={x + barW / 2} y={chartH - barH - 6}
+                textAnchor="middle" fontSize={11} fontWeight={700}
+                fill={swrColor(r.swr)}
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {r.swr > 100 ? ">100" : r.swr.toFixed(1)}
+              </text>
+              <text
+                x={x + barW / 2} y={chartH + 16}
+                textAnchor="middle" fontSize={11} fontWeight={600}
+                fill="var(--text-primary, #e0e0e0)"
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {r.band}
+              </text>
+              {!r.passR && (
+                <text
+                  x={x + barW / 2} y={chartH + 30}
+                  textAnchor="middle" fontSize={8} fontWeight={700}
+                  fill="#ef4444"
+                  fontFamily="'JetBrains Mono', monospace"
+                >
+                  R={r.tunerR.toFixed(0)}Ω
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function EfficiencyBarChart({ results, title }) {
+  const barW = 52;
+  const chartH = 200;
+  const chartW = results.length * (barW + 12) + 40;
+
+  return (
+    <div style={{ marginBottom: 28 }}>
+      {title && <div style={{
+        fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+        letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 10,
+        fontFamily: "'JetBrains Mono', monospace"
+      }}>{title}</div>}
+      <svg width="100%" viewBox={`0 0 ${chartW} ${chartH + 40}`} style={{ maxWidth: chartW }}>
+        {/* 50% threshold line */}
+        <line
+          x1={20} x2={chartW - 10}
+          y1={chartH - (50 / 100) * chartH}
+          y2={chartH - (50 / 100) * chartH}
+          stroke="#f97316" strokeWidth={1.5} strokeDasharray="6,3" opacity={0.6}
+        />
+        <text
+          x={chartW - 8} y={chartH - (50 / 100) * chartH - 4}
+          fontSize={9} fill="#f97316" textAnchor="end"
+          fontFamily="'JetBrains Mono', monospace"
+        >50% threshold</text>
+
+        {results.map((r, i) => {
+          const barH = (r.efficiency / 100) * chartH;
+          const x = 20 + i * (barW + 12);
+          return (
+            <g key={r.band}>
+              {/* Background bar (gray, full height = 100%) */}
+              <rect
+                x={x} y={0} width={barW} height={chartH}
+                rx={4}
+                fill="rgba(255,255,255,0.03)"
+              />
+              {/* Efficiency bar */}
+              <rect
+                x={x} y={chartH - barH} width={barW} height={barH}
+                rx={4}
+                fill={effColor(r.efficiency)}
+                opacity={0.85}
+              />
+              {/* Percentage label */}
+              <text
+                x={x + barW / 2} y={chartH - barH - 6}
+                textAnchor="middle" fontSize={11} fontWeight={700}
+                fill={effColor(r.efficiency)}
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {r.efficiency.toFixed(0)}%
+              </text>
+              {/* Loss breakdown inside bar */}
+              {barH > 40 && (
+                <text
+                  x={x + barW / 2} y={chartH - barH / 2 + 4}
+                  textAnchor="middle" fontSize={8} fontWeight={600}
+                  fill="rgba(0,0,0,0.6)"
+                  fontFamily="'JetBrains Mono', monospace"
+                >
+                  {r.totalLossDb.toFixed(1)}dB
+                </text>
+              )}
+              {/* Band label */}
+              <text
+                x={x + barW / 2} y={chartH + 16}
+                textAnchor="middle" fontSize={11} fontWeight={600}
+                fill="var(--text-primary, #e0e0e0)"
+                fontFamily="'JetBrains Mono', monospace"
+              >
+                {r.band}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function HeatmapChart({ feedZ0, antLen, balunRatio, setAntLen, setFeedLen }) {
+  // Sweep feed lengths for this antenna length and Z0
+  const feedLens = [];
+  for (let fl = 20; fl <= 120; fl += 2) feedLens.push(fl);
+
+  const data = useMemo(() => {
+    return feedLens.map(fl => {
+      const analysis = analyzeConfig(antLen, fl, feedZ0, balunRatio);
+      return {
+        feedLen: fl,
+        maxSWR: analysis.maxSWR,
+        allPass: analysis.allPass,
+        results: analysis.results,
+      };
+    });
+  }, [antLen, feedZ0, balunRatio]);
+
+  const cellH = 20;
+  const cellW = 60;
+  const labelW = 50;
+  const topMargin = 25;
+
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <svg
+        width="100%"
+        viewBox={`0 0 ${labelW + BANDS.length * cellW + 20} ${topMargin + data.length * cellH + 10}`}
+        style={{ maxWidth: labelW + BANDS.length * cellW + 20, fontSize: 10 }}
+      >
+        {/* Column headers */}
+        {BANDS.map((b, ci) => (
+          <text
+            key={b.name}
+            x={labelW + ci * cellW + cellW / 2}
+            y={topMargin - 6}
+            textAnchor="middle"
+            fontSize={10}
+            fontWeight={700}
+            fill="var(--text-primary, #e0e0e0)"
+            fontFamily="'JetBrains Mono', monospace"
+          >{b.name}</text>
+        ))}
+
+        {data.map((row, ri) => (
+          <g key={row.feedLen}>
+            <text
+              x={labelW - 6}
+              y={topMargin + ri * cellH + cellH / 2 + 3}
+              textAnchor="end"
+              fontSize={9}
+              fill="var(--text-secondary, #aaa)"
+              fontFamily="'JetBrains Mono', monospace"
+            >{row.feedLen}′</text>
+            {row.results.map((r, ci) => {
+              const swr = Math.min(r.swr, 20);
+              // Color: green (<3) -> yellow (5) -> orange (8) -> red (>10)
+              let hue = Math.max(0, 120 - (swr / 15) * 120);
+              let sat = swr > 10 ? 70 : 60;
+              let light = swr > 10 ? 35 : 40;
+              return (
+                <g key={r.band}
+                  style={{ cursor: "pointer" }}
+                  onClick={() => { setFeedLen(row.feedLen); }}
+                >
+                  <rect
+                    x={labelW + ci * cellW + 1}
+                    y={topMargin + ri * cellH + 1}
+                    width={cellW - 2}
+                    height={cellH - 2}
+                    rx={3}
+                    fill={`hsl(${hue}, ${sat}%, ${light}%)`}
+                    opacity={0.85}
+                  />
+                  <text
+                    x={labelW + ci * cellW + cellW / 2}
+                    y={topMargin + ri * cellH + cellH / 2 + 3}
+                    textAnchor="middle"
+                    fontSize={9}
+                    fontWeight={600}
+                    fill={swr > 10 ? "#fca5a5" : "#fff"}
+                    fontFamily="'JetBrains Mono', monospace"
+                  >{r.swr > 100 ? ">99" : r.swr.toFixed(1)}</text>
+                </g>
+              );
+            })}
+            {/* Row indicator if all pass */}
+            {row.allPass && (
+              <text
+                x={labelW + BANDS.length * cellW + 6}
+                y={topMargin + ri * cellH + cellH / 2 + 3}
+                fontSize={11}
+              >✓</text>
+            )}
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
+function ImpedanceTable({ results }) {
+  return (
+    <div style={{ overflowX: "auto" }}>
+      <table style={{
+        width: "100%", borderCollapse: "collapse", fontSize: 12,
+        fontFamily: "'JetBrains Mono', monospace",
+      }}>
+        <thead>
+          <tr style={{ borderBottom: "2px solid rgba(255,255,255,0.15)" }}>
+            {["Band", "After Balun (Ω)", "SWR", "Line Loss", "Tuner Loss", "Total Loss", "Efficiency"].map(h => (
+              <th key={h} style={{
+                padding: "8px 10px", textAlign: "left", fontSize: 10,
+                fontWeight: 700, color: "var(--text-secondary, #999)",
+                letterSpacing: "0.05em", textTransform: "uppercase",
+              }}>{h}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {results.map(r => (
+            <tr key={r.band} style={{
+              borderBottom: "1px solid rgba(255,255,255,0.06)",
+              background: effBg(r.efficiency),
+            }}>
+              <td style={{ padding: "7px 10px", fontWeight: 700, color: "var(--text-primary, #e0e0e0)" }}>{r.band}</td>
+              <td style={{ padding: "7px 10px", color: "var(--text-primary, #ccc)" }}>
+                <span style={{
+                  color: r.tunerR < MIN_R ? "#ef4444" : r.tunerR < 25 ? "#eab308" : "var(--text-primary, #ccc)",
+                  fontWeight: r.tunerR < MIN_R ? 700 : 400,
+                }}>{r.tunerR.toFixed(1)}</span>
+                {" "}{r.tunerX >= 0 ? "+" : "−"} j{Math.abs(r.tunerX).toFixed(1)}
+                {r.tunerR < MIN_R && <span style={{ color: "#ef4444", fontSize: 10 }}> R!</span>}
+              </td>
+              <td style={{
+                padding: "7px 10px", fontWeight: 700,
+                color: swrColor(r.swr),
+              }}>
+                {r.swr > 100 ? ">100" : r.swr.toFixed(1)}
+                {r.pass ? " ✓" : r.passSWR ? "" : " ✗"}
+              </td>
+              <td style={{ padding: "7px 10px", color: "var(--text-primary, #ccc)" }}>
+                {r.lineLossDb.toFixed(2)} dB
+              </td>
+              <td style={{
+                padding: "7px 10px", fontWeight: 600,
+                color: r.tunerLossDb > 3 ? "#f97316" : r.tunerLossDb > 1 ? "#eab308" : "var(--text-primary, #ccc)",
+              }}>
+                {r.tunerLossDb.toFixed(2)} dB
+              </td>
+              <td style={{
+                padding: "7px 10px", fontWeight: 600,
+                color: r.totalLossDb > 4 ? "#ef4444" : r.totalLossDb > 2 ? "#f97316" : "var(--text-primary, #ccc)",
+              }}>
+                {r.totalLossDb.toFixed(2)} dB
+              </td>
+              <td style={{
+                padding: "7px 10px", fontWeight: 700,
+                color: effColor(r.efficiency),
+              }}>
+                {r.efficiency.toFixed(0)}%
+                {r.efficiency >= 80 ? "" : r.efficiency >= 50 ? " ⚠" : " ⚠⚠"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+// ─── Main App ────────────────────────────────────────────────────────
+function DoubletAnalyzer() {
+  const [antLen, setAntLen] = useState(44);
+  const [feedLen, setFeedLen] = useState(76);
+  const [feedZ0, setFeedZ0] = useState(450);
+  const [balunRatio, setBalunRatio] = useState(4);
+  const [showHeatmap, setShowHeatmap] = useState(true);
+  const [tab, setTab] = useState("explorer");
+
+  const analysis = useMemo(() => analyzeConfig(antLen, feedLen, feedZ0, balunRatio), [antLen, feedLen, feedZ0, balunRatio]);
+  const bestConfigs = useMemo(() => findBestConfigs(balunRatio), [balunRatio]);
+
+  const cardStyle = {
+    background: "rgba(255,255,255,0.03)",
+    border: "1px solid rgba(255,255,255,0.08)",
+    borderRadius: 12,
+    padding: 20,
+    marginBottom: 16,
+  };
+
+  return (
+    <div style={{
+      fontFamily: "'IBM Plex Sans', 'Segoe UI', sans-serif",
+      color: "var(--text-primary, #e8e8e8)",
+      background: "linear-gradient(180deg, #0d1117 0%, #161b22 100%)",
+      minHeight: "100vh",
+      padding: "24px 20px",
+      maxWidth: 860,
+      margin: "0 auto",
+    }}>
+      {/* Header */}
+      <div style={{ marginBottom: 28 }}>
+        <div style={{
+          fontSize: 11, fontWeight: 700, letterSpacing: "0.12em",
+          textTransform: "uppercase", color: "#f97316", marginBottom: 6,
+          fontFamily: "'JetBrains Mono', monospace",
+        }}>⚡ Ham Radio Antenna Lab</div>
+        <h1 style={{
+          fontSize: 26, fontWeight: 800, margin: 0, lineHeight: 1.2,
+          background: "linear-gradient(135deg, #f97316, #eab308, #22c55e)",
+          WebkitBackgroundClip: "text", WebkitTextFillColor: "transparent",
+        }}>Doublet Antenna Analyzer</h1>
+        <div style={{
+          fontSize: 13, color: "var(--text-secondary, #8b949e)", marginTop: 6,
+          lineHeight: 1.5,
+        }}>
+          40m–10m • Ladder Line Feed • MFJ-993B with Selectable Balun • SWR ≤ 10 Target
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div style={{ display: "flex", gap: 4, marginBottom: 20 }}>
+        {[
+          { id: "explorer", label: "🔧 Explorer" },
+          { id: "best", label: "🏆 Best Configs" },
+          { id: "heatmap", label: "🗺 Heatmap" },
+        ].map(t => (
+          <button key={t.id} onClick={() => setTab(t.id)} style={{
+            padding: "8px 16px", fontSize: 12, fontWeight: 600,
+            background: tab === t.id ? "rgba(249,115,22,0.15)" : "rgba(255,255,255,0.03)",
+            color: tab === t.id ? "#f97316" : "var(--text-secondary, #8b949e)",
+            border: tab === t.id ? "1px solid rgba(249,115,22,0.3)" : "1px solid rgba(255,255,255,0.08)",
+            borderRadius: 8, cursor: "pointer",
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>{t.label}</button>
+        ))}
+      </div>
+
+      {/* Controls (shared) */}
+      <div style={{
+        ...cardStyle,
+        display: "grid",
+        gridTemplateColumns: "1fr 1fr",
+        gap: 16,
+      }}>
+        <div>
+          <label style={{
+            fontSize: 10, fontWeight: 700, letterSpacing: "0.06em",
+            textTransform: "uppercase", color: "var(--text-secondary, #8b949e)",
+            display: "block", marginBottom: 6,
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>Antenna Length</label>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input type="range" min={30} max={110} step={1} value={antLen}
+              onChange={e => setAntLen(+e.target.value)}
+              style={{ flex: 1, accentColor: "#f97316" }}
+            />
+            <span style={{
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 16, fontWeight: 700, color: "#f97316", minWidth: 55,
+            }}>{antLen} ft</span>
+          </div>
+        </div>
+        <div>
+          <label style={{
+            fontSize: 10, fontWeight: 700, letterSpacing: "0.06em",
+            textTransform: "uppercase", color: "var(--text-secondary, #8b949e)",
+            display: "block", marginBottom: 6,
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>Feed Line Length</label>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <input type="range" min={20} max={120} step={1} value={feedLen}
+              onChange={e => setFeedLen(+e.target.value)}
+              style={{ flex: 1, accentColor: "#eab308" }}
+            />
+            <span style={{
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 16, fontWeight: 700, color: "#eab308", minWidth: 55,
+            }}>{feedLen} ft</span>
+          </div>
+        </div>
+        <div>
+          <label style={{
+            fontSize: 10, fontWeight: 700, letterSpacing: "0.06em",
+            textTransform: "uppercase", color: "var(--text-secondary, #8b949e)",
+            display: "block", marginBottom: 6,
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>Feed Line Impedance</label>
+          <div style={{ display: "flex", gap: 6 }}>
+            {FEED_IMPEDANCES.map(z => (
+              <button key={z} onClick={() => setFeedZ0(z)} style={{
+                flex: 1, padding: "8px 0", fontSize: 14, fontWeight: 700,
+                fontFamily: "'JetBrains Mono', monospace",
+                background: feedZ0 === z ? "rgba(34,197,94,0.15)" : "rgba(255,255,255,0.04)",
+                color: feedZ0 === z ? "#22c55e" : "var(--text-secondary, #8b949e)",
+                border: feedZ0 === z ? "1px solid rgba(34,197,94,0.3)" : "1px solid rgba(255,255,255,0.08)",
+                borderRadius: 8, cursor: "pointer",
+              }}>{z}Ω</button>
+            ))}
+          </div>
+        </div>
+        <div>
+          <label style={{
+            fontSize: 10, fontWeight: 700, letterSpacing: "0.06em",
+            textTransform: "uppercase", color: "var(--text-secondary, #8b949e)",
+            display: "block", marginBottom: 6,
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>Balun Ratio</label>
+          <div style={{ display: "flex", gap: 4 }}>
+            {BALUN_RATIOS.map(r => (
+              <button key={r} onClick={() => setBalunRatio(r)} style={{
+                flex: 1, padding: "8px 0", fontSize: 13, fontWeight: 700,
+                fontFamily: "'JetBrains Mono', monospace",
+                background: balunRatio === r ? "rgba(168,85,247,0.15)" : "rgba(255,255,255,0.04)",
+                color: balunRatio === r ? "#a855f7" : "var(--text-secondary, #8b949e)",
+                border: balunRatio === r ? "1px solid rgba(168,85,247,0.3)" : "1px solid rgba(255,255,255,0.08)",
+                borderRadius: 8, cursor: "pointer",
+              }}>{r}:1</button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Status badge */}
+      <div style={{
+        ...cardStyle,
+        padding: "14px 20px",
+        background: analysis.allPass ? "rgba(34,197,94,0.08)" : "rgba(239,68,68,0.08)",
+        border: analysis.allPass ? "1px solid rgba(34,197,94,0.2)" : "1px solid rgba(239,68,68,0.2)",
+      }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: analysis.allPass ? 0 : 6 }}>
+          <span style={{
+            fontSize: 14, fontWeight: 700,
+            color: analysis.allPass ? "#22c55e" : "#ef4444",
+          }}>
+            {analysis.allPass
+              ? "✓ ALL BANDS PASS (SWR ≤ 10 and R ≥ 15Ω)"
+              : !analysis.allSWR
+                ? "✗ SOME BANDS EXCEED 10:1 SWR"
+                : "✗ SOME BANDS HAVE LOW RESISTANCE"}
+          </span>
+          <div style={{
+            fontFamily: "'JetBrains Mono', monospace", fontSize: 12,
+            color: "var(--text-secondary, #8b949e)",
+          }}>
+            Max SWR: <span style={{ color: swrColor(analysis.maxSWR), fontWeight: 700 }}>
+              {analysis.maxSWR > 100 ? ">100" : analysis.maxSWR.toFixed(1)}:1
+            </span>
+            &nbsp;&nbsp;|&nbsp;&nbsp;
+            Min R: <span style={{ color: analysis.minR < MIN_R ? "#ef4444" : analysis.minR < 25 ? "#eab308" : "#22c55e", fontWeight: 700 }}>
+              {analysis.minR.toFixed(1)}Ω
+            </span>
+            &nbsp;&nbsp;|&nbsp;&nbsp;
+            Worst Eff: <span style={{ color: effColor(analysis.worstEff), fontWeight: 700 }}>
+              {analysis.worstEff.toFixed(0)}%
+            </span>
+          </div>
+        </div>
+        {!analysis.allR && analysis.allSWR && (
+          <div style={{
+            fontSize: 12, color: "#f97316", marginTop: 4,
+            fontFamily: "'JetBrains Mono', monospace",
+          }}>
+            ⚠ R &lt; {MIN_R}Ω on {analysis.lowRBands.join(", ")} — tuner will struggle and waste power on {analysis.lowRBands.length === 1 ? "this band" : "these bands"}
+          </div>
+        )}
+      </div>
+
+      {/* ─── Tab: Explorer ─── */}
+      {tab === "explorer" && (
+        <>
+          <div style={cardStyle}>
+            <SWRBarChart results={analysis.results} title={`SWR by Band at Tuner Input (after ${balunRatio}:1 balun, vs 50Ω)`} />
+          </div>
+
+          <div style={cardStyle}>
+            <EfficiencyBarChart results={analysis.results} title="Estimated Power Delivered to Antenna (line + tuner loss)" />
+          </div>
+
+          <div style={cardStyle}>
+            <div style={{
+              fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+              letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 12,
+              fontFamily: "'JetBrains Mono', monospace"
+            }}>Impedance Detail</div>
+            <ImpedanceTable results={analysis.results} />
+          </div>
+
+          <div style={{
+            ...cardStyle, fontSize: 12, lineHeight: 1.7,
+            color: "var(--text-secondary, #8b949e)",
+          }}>
+            <strong style={{ color: "var(--text-primary, #e0e0e0)" }}>How to read this:</strong> "After Balun" is the
+            impedance the tuner sees. SWR alone doesn't tell the full story — a low R (under ~15Ω)
+            forces the tuner into a high-Q match that wastes power as heat. "Tuner Loss" estimates
+            this penalty assuming a T-network with Q<sub>u</sub>≈100 (conservative for the MFJ-993B).
+            "Efficiency" is the estimated percentage of transmitter power that reaches the antenna
+            after both line loss and tuner loss. Green ≥80%, yellow 40–60%, red &lt;25%.
+          </div>
+        </>
+      )}
+
+      {/* ─── Tab: Best Configs ─── */}
+      {tab === "best" && (
+        <div style={cardStyle}>
+          <div style={{
+            fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+            letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 14,
+            fontFamily: "'JetBrains Mono', monospace"
+          }}>Top Configurations — {balunRatio}:1 Balun (SWR ≤ 10 and R ≥ {MIN_R}Ω, ranked by efficiency)</div>
+          {bestConfigs.length === 0 ? (
+            <div style={{ color: "#ef4444", padding: 20 }}>
+              No configurations found with all bands under 10:1. Try adjusting constraints.
+            </div>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table style={{
+                width: "100%", borderCollapse: "collapse", fontSize: 11,
+                fontFamily: "'JetBrains Mono', monospace",
+              }}>
+                <thead>
+                  <tr style={{ borderBottom: "2px solid rgba(255,255,255,0.15)" }}>
+                    {["#", "Ant", "Feed", "Z₀", "Max SWR", "Worst Eff", "Bands SWR"].map(h => (
+                      <th key={h} style={{
+                        padding: "7px 8px", textAlign: "left", fontSize: 9,
+                        fontWeight: 700, color: "var(--text-secondary, #999)",
+                        letterSpacing: "0.05em", textTransform: "uppercase",
+                      }}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {bestConfigs.map((cfg, i) => (
+                    <tr key={i}
+                      style={{
+                        borderBottom: "1px solid rgba(255,255,255,0.06)",
+                        cursor: "pointer",
+                        background: (antLen === cfg.antLen && feedLen === cfg.feedLen && feedZ0 === cfg.z0)
+                          ? "rgba(249,115,22,0.1)" : "transparent",
+                      }}
+                      onClick={() => {
+                        setAntLen(cfg.antLen);
+                        setFeedLen(cfg.feedLen);
+                        setFeedZ0(cfg.z0);
+                        setTab("explorer");
+                      }}
+                    >
+                      <td style={{ padding: "6px 8px", color: "#f97316", fontWeight: 700 }}>{i + 1}</td>
+                      <td style={{ padding: "6px 8px" }}>{cfg.antLen}′</td>
+                      <td style={{ padding: "6px 8px" }}>{cfg.feedLen}′</td>
+                      <td style={{ padding: "6px 8px" }}>{cfg.z0}Ω</td>
+                      <td style={{ padding: "6px 8px", color: swrColor(cfg.maxSWR), fontWeight: 700 }}>
+                        {cfg.maxSWR.toFixed(1)}:1
+                      </td>
+                      <td style={{ padding: "6px 8px", color: effColor(cfg.worstEff), fontWeight: 700 }}>
+                        {cfg.worstEff.toFixed(0)}%
+                      </td>
+                      <td style={{ padding: "6px 8px" }}>
+                        {cfg.results.map(r => (
+                          <span key={r.band} style={{
+                            display: "inline-block", padding: "1px 5px", marginRight: 3,
+                            borderRadius: 4, fontSize: 9,
+                            background: swrBg(r.swr), color: swrColor(r.swr),
+                          }}>
+                            {r.band}:{r.swr.toFixed(1)}
+                          </span>
+                        ))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+          <div style={{
+            marginTop: 12, fontSize: 11, color: "var(--text-secondary, #777)",
+            fontStyle: "italic",
+          }}>
+            Click any row to load that configuration in the Explorer tab.
+          </div>
+        </div>
+      )}
+
+      {/* ─── Tab: Heatmap ─── */}
+      {tab === "heatmap" && (
+        <div style={cardStyle}>
+          <div style={{
+            fontSize: 13, fontWeight: 600, color: "var(--text-secondary)",
+            letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 4,
+            fontFamily: "'JetBrains Mono', monospace"
+          }}>
+            SWR Heatmap — {antLen}ft Antenna / {feedZ0}Ω Line / {balunRatio}:1 Balun
+          </div>
+          <div style={{
+            fontSize: 11, color: "var(--text-secondary, #777)", marginBottom: 14,
+          }}>
+            Rows = feed line length (ft). Green = low SWR, red = high SWR. Click a row to select. ✓ = all bands pass.
+          </div>
+          <HeatmapChart
+            feedZ0={feedZ0}
+            antLen={antLen}
+            balunRatio={balunRatio}
+            setAntLen={setAntLen}
+            setFeedLen={setFeedLen}
+          />
+          <div style={{ marginTop: 10, display: "flex", gap: 12, fontSize: 10, color: "#999" }}>
+            <span>🟢 SWR ≤ 3</span>
+            <span>🟡 SWR 3–8</span>
+            <span>🔴 SWR &gt; 10</span>
+          </div>
+        </div>
+      )}
+
+      {/* Footer note */}
+      <div style={{
+        marginTop: 20, padding: "14px 18px", fontSize: 11, lineHeight: 1.6,
+        color: "var(--text-secondary, #666)",
+        background: "rgba(255,255,255,0.02)",
+        border: "1px solid rgba(255,255,255,0.05)",
+        borderRadius: 10,
+        fontFamily: "'JetBrains Mono', monospace",
+      }}>
+        <strong style={{ color: "var(--text-primary, #bbb)" }}>Notes:</strong> This model uses
+        simplified antenna impedance calculations (sinusoidal current distribution, approximate
+        radiation resistance). Real-world results will vary with height above ground, ground
+        conductivity, nearby objects, and wire gauge. The balun transformation assumes ideal
+        operation. Tuner loss is estimated using a T-network model with component Q<sub>u</sub>=100,
+        which is conservative for the MFJ-993B's relay-switched L and C elements. Real tuner
+        loss depends on the specific L/C values selected by the autotuner algorithm — actual
+        efficiency may be somewhat better or worse. The efficiency figure combines feed line
+        loss (with SWR correction) and estimated tuner loss; it does not include balun insertion
+        loss or mismatch at the antenna-to-air interface.
+      </div>
+    </div>
+  );
+}
+
+
+ReactDOM.createRoot(document.getElementById("root")).render(<DoubletAnalyzer />);
+</script>
+</body>
+</html>
