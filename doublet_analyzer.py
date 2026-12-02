@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import cmath
 import dataclasses
+import enum
 import math
 import re
 import shutil
@@ -49,44 +50,112 @@ MIN_HEIGHT_FT = 10.0
 MAX_HEIGHT_FT = 100.0
 
 
+class JudgeAt(enum.Enum):
+    """Which in-band frequencies decide whether a band passes.
+
+    The tuner is retuned whenever the operator changes frequency, so the
+    usual question is whether it matches efficiently where the operator
+    transmits: each band's CW / digital or phone frequency
+    (``Band.cw_mhz`` / ``Band.phone_mhz``). ``BAND`` instead requires the
+    low edge, center, and high edge to pass.
+    """
+
+    CW = "cw"
+    PHONE = "phone"
+    BOTH = "both"
+    BAND = "band"
+
+    @property
+    def label(self) -> str:
+        """Short name for a control, e.g. 'CW + Phone'."""
+        return _JUDGE_AT_LABELS[self]
+
+    @property
+    def phrase(self) -> str:
+        """Wording for sentences, e.g. 'pass at CW + phone'."""
+        return _JUDGE_AT_PHRASES[self]
+
+
+_JUDGE_AT_LABELS = {
+    JudgeAt.CW: "CW / Digital",
+    JudgeAt.PHONE: "Phone",
+    JudgeAt.BOTH: "CW + Phone",
+    JudgeAt.BAND: "Whole Band",
+}
+_JUDGE_AT_PHRASES = {
+    JudgeAt.CW: "at CW / digital",
+    JudgeAt.PHONE: "at phone",
+    JudgeAt.BOTH: "at CW + phone",
+    JudgeAt.BAND: "across the whole band",
+}
+DEFAULT_JUDGE_AT = JudgeAt.BOTH
+
+
 @dataclasses.dataclass(frozen=True)
 class Band:
-    """One amateur band, analyzed at its edges and center."""
+    """One amateur band: US allocation edges plus typical operating frequencies.
+
+    ``cw_mhz`` is a typical CW / digital frequency and ``phone_mhz`` a
+    typical SSB frequency (None where the band has no phone allocation).
+    """
 
     name: str
     center_mhz: float
     low_mhz: float
     high_mhz: float
+    cw_mhz: float
+    phone_mhz: float | None
 
     @property
-    def sample_freqs(self) -> tuple[float, float, float]:
-        """Frequencies used for worst-case band evaluation."""
+    def sample_freqs(self) -> tuple[float, ...]:
+        """Every frequency NEC2 evaluates for this band, ascending.
+
+        The union of the edges, center, and operating frequencies, so any
+        JudgeAt choice can be applied without re-running NEC2.
+        """
+        operating_freqs = ((self.cw_mhz,) if self.phone_mhz is None
+                           else (self.cw_mhz, self.phone_mhz))
+        return tuple(sorted({self.low_mhz, self.center_mhz, self.high_mhz,
+                             *operating_freqs}))
+
+    def judged_freqs(self, judge_at: JudgeAt) -> tuple[float, ...]:
+        """The frequencies that decide pass/fail under ``judge_at``, ascending.
+
+        A band with no phone allocation is judged at its CW frequency.
+        """
+        phone_mhz = self.cw_mhz if self.phone_mhz is None else self.phone_mhz
+        if judge_at is JudgeAt.CW:
+            return (self.cw_mhz,)
+        if judge_at is JudgeAt.PHONE:
+            return (phone_mhz,)
+        if judge_at is JudgeAt.BOTH:
+            return tuple(sorted({self.cw_mhz, phone_mhz}))
         return (self.low_mhz, self.center_mhz, self.high_mhz)
 
 
 BANDS = (
-    Band("160m", 1.9, 1.8, 2.0),
-    Band("80m", 3.75, 3.5, 4.0),
-    Band("40m", 7.15, 7.0, 7.3),
-    Band("30m", 10.125, 10.1, 10.15),
-    Band("20m", 14.175, 14.0, 14.35),
-    Band("17m", 18.118, 18.068, 18.168),
-    Band("15m", 21.225, 21.0, 21.45),
-    Band("12m", 24.94, 24.89, 24.99),
-    Band("10m", 28.85, 28.0, 29.7),
-    Band("6m", 52.0, 50.0, 54.0),
+    Band("160m", 1.9, 1.8, 2.0, cw_mhz=1.820, phone_mhz=1.900),
+    Band("80m", 3.75, 3.5, 4.0, cw_mhz=3.550, phone_mhz=3.850),
+    Band("40m", 7.15, 7.0, 7.3, cw_mhz=7.040, phone_mhz=7.200),
+    Band("30m", 10.125, 10.1, 10.15, cw_mhz=10.120, phone_mhz=None),
+    Band("20m", 14.175, 14.0, 14.35, cw_mhz=14.040, phone_mhz=14.250),
+    Band("17m", 18.118, 18.068, 18.168, cw_mhz=18.085, phone_mhz=18.140),
+    Band("15m", 21.225, 21.0, 21.45, cw_mhz=21.050, phone_mhz=21.350),
+    Band("12m", 24.94, 24.89, 24.99, cw_mhz=24.905, phone_mhz=24.960),
+    Band("10m", 28.85, 28.0, 29.7, cw_mhz=28.050, phone_mhz=28.400),
+    Band("6m", 52.0, 50.0, 54.0, cw_mhz=50.090, phone_mhz=50.150),
 )
 
 HIGHEST_FREQ_MHZ = max(band.high_mhz for band in BANDS)
 
 # The startup configuration is the ZS6BKW / G0GSF doublet; these are the
-# bands it is rated for that also hold up under worst-case band sampling
-# (10m is on the maker's list but fails across its full 28.0-29.7 width).
+# bands it is rated for that also pass under the default CW + phone judging
+# (10m is on the maker's list but fails at its CW frequency, 28.050 MHz).
 ZS6BKW_RATED_BANDS = ("40m", "20m", "17m", "12m")
 
 
 def band_sample_freqs() -> list[float]:
-    """All NEC2 evaluation frequencies: low/center/high for every band."""
+    """All NEC2 evaluation frequencies: every band's sample_freqs, in band order."""
     return [freq for band in BANDS for freq in band.sample_freqs]
 
 
@@ -122,7 +191,8 @@ def main() -> int:
         nec2c_path=nec2c_path,
     )
     feed_line = LadderLine(characteristic_z_ohms=args.z0, length_ft=args.feed_length)
-    analyzer = DoubletSystemAnalyzer(nec_model, feed_line, args.balun, args.max_swr)
+    analyzer = DoubletSystemAnalyzer(nec_model, feed_line, args.balun,
+                                     args.max_swr, args.judge_at)
 
     print_configuration(args, ground)
     print(f"\nRunning NEC2 model at {args.height:.0f} ft height ...")
@@ -166,9 +236,10 @@ def main() -> int:
 
         optimizer = ConfigurationOptimizer(feedpoint_supplier, args.balun,
                                            max_swr=args.max_swr,
-                                           required_band_names=args.bands)
+                                           required_band_names=args.bands,
+                                           judge_at=args.judge_at)
         best_configs = optimizer.find_best_configs()
-        print_best_configs(best_configs)
+        print_best_configs(best_configs, args.judge_at)
 
     print(f"\nPlots written to {args.output_dir}/")
     return 0
@@ -195,6 +266,11 @@ def _parse_args() -> argparse.Namespace:
                         help="maximum acceptable SWR for a band to pass, "
                              f"{MIN_SWR_LIMIT:g}-{MAX_SWR_LIMIT:g} "
                              f"(default {SWR_LIMIT:g})")
+    parser.add_argument("--judge-at", type=JudgeAt, default=DEFAULT_JUDGE_AT,
+                        metavar="{" + ",".join(mode.value for mode in JudgeAt) + "}",
+                        help="frequencies that decide whether a band passes: "
+                             "cw (CW/digital), phone, both (default), or band "
+                             "(low edge, center, and high edge)")
     parser.add_argument("--ground-epsilon", type=float, default=13.0,
                         help="ground relative permittivity (default 13, average soil)")
     parser.add_argument("--ground-sigma", type=float, default=0.005,
@@ -262,7 +338,7 @@ def resolve_nec2c(requested_path: str) -> str | None:
 def _config_label(args: argparse.Namespace) -> str:
     return (f"{args.antenna_length:.0f} ft doublet at {args.height:.0f} ft, "
             f"{args.feed_length:.0f} ft of {args.z0:.0f} Ω line, "
-            f"{args.balun}:1 balun")
+            f"{args.balun}:1 balun, judged {args.judge_at.phrase}")
 
 
 # ─── NEC2 antenna model ──────────────────────────────────────────────────────
@@ -703,26 +779,28 @@ def tuner_loss_db(z_after_balun: complex, unloaded_q: float = 100.0) -> float:
 
 @dataclasses.dataclass(frozen=True)
 class BandResult:
-    """Worst-case signal-chain analysis of one band.
+    """Signal-chain analysis of one band at its judged frequencies.
 
-    Each band is evaluated at its low edge, center, and high edge:
-    ``swr``, the losses, and ``efficiency_pct`` are the worst sample;
-    ``swr_min`` is the best sample (so tables can show the in-band range);
-    ``feedpoint_z``/``tuner_z`` are the band-center values for display.
+    ``swr`` (and pass/fail) is the worst judged frequency, and
+    ``judged_swrs`` holds the SWR at each judged frequency in ascending
+    frequency order; the losses and ``efficiency_pct`` come from the least
+    efficient judged frequency; ``feedpoint_z``/``tuner_z`` are taken where
+    SWR is highest, so they agree with ``swr``.
     """
 
     band: Band
+    judge_at: JudgeAt
     feedpoint_z: complex
     tuner_z: complex
     swr: float
-    swr_min: float
+    judged_swrs: tuple[float, ...]
     line_loss_db: float
     tuner_loss_db: float
     total_loss_db: float
     efficiency_pct: float
     min_tuner_resistance: float
     balun_stress: bool
-    feedpoint_samples: tuple[tuple[float, complex], ...]
+    judged_samples: tuple[tuple[float, complex], ...]
     swr_limit: float = SWR_LIMIT
 
     @property
@@ -742,17 +820,19 @@ class DoubletSystemAnalyzer:
     """Chains the NEC2 feedpoint model through the feed line, balun, and tuner."""
 
     def __init__(self, nec_model: Nec2DoubletModel, feed_line: LadderLine,
-                 balun_ratio: int, max_swr: float = SWR_LIMIT) -> None:
+                 balun_ratio: int, max_swr: float = SWR_LIMIT,
+                 judge_at: JudgeAt = DEFAULT_JUDGE_AT) -> None:
         self.nec_model = nec_model
         self.feed_line = feed_line
         self.balun_ratio = balun_ratio
         self.max_swr = max_swr
+        self.judge_at = judge_at
 
     def analyze(self, height_ft: float) -> list[BandResult]:
         feedpoint_impedances = self.nec_model.feedpoint_impedances(
             height_ft, band_sample_freqs())
         return [analyze_band(band, band_samples, self.feed_line,
-                             self.balun_ratio, self.max_swr)
+                             self.balun_ratio, self.max_swr, self.judge_at)
                 for band, band_samples
                 in zip(BANDS, group_impedances_by_band(feedpoint_impedances))]
 
@@ -774,35 +854,41 @@ class _FrequencySample:
 def analyze_band(band: Band,
                  feedpoint_samples: tuple[tuple[float, complex], ...],
                  feed_line: LadderLine, balun_ratio: int,
-                 max_swr: float = SWR_LIMIT) -> BandResult:
-    """Feedpoint -> line -> balun -> tuner chain, worst case across the band.
+                 max_swr: float = SWR_LIMIT,
+                 judge_at: JudgeAt = DEFAULT_JUDGE_AT) -> BandResult:
+    """Feedpoint -> line -> balun -> tuner chain at the band's judged frequencies.
 
-    ``feedpoint_samples`` holds (frequency MHz, feedpoint Z) pairs in
-    ascending frequency order — normally the band's low edge, center, and
-    high edge from ``Band.sample_freqs``.
+    ``feedpoint_samples`` holds (frequency MHz, feedpoint Z) pairs for every
+    frequency in ``Band.sample_freqs``; only the ones ``judge_at`` selects
+    are analyzed.
     """
+    judged_freqs = band.judged_freqs(judge_at)
+    judged_samples = tuple((freq, z_feedpoint)
+                           for freq, z_feedpoint in feedpoint_samples
+                           if freq in judged_freqs)
     samples = [_analyze_frequency(freq, z_feedpoint, feed_line, balun_ratio)
-               for freq, z_feedpoint in feedpoint_samples]
-    center = samples[len(samples) // 2]
-    worst = min(samples, key=lambda sample: sample.efficiency_pct)
+               for freq, z_feedpoint in judged_samples]
+    highest_swr = max(samples, key=lambda sample: sample.swr)
+    least_efficient = min(samples, key=lambda sample: sample.efficiency_pct)
     balun_stress = any(
         abs(sample.z_balun_input) > BALUN_STRESS_MAX_Z_OHMS
         or sample.z_balun_input.real < BALUN_STRESS_MIN_R_OHMS
         for sample in samples)
     return BandResult(
         band=band,
-        feedpoint_z=center.z_feedpoint,
-        tuner_z=center.z_after_balun,
-        swr=max(sample.swr for sample in samples),
-        swr_min=min(sample.swr for sample in samples),
-        line_loss_db=worst.line_loss_db,
-        tuner_loss_db=worst.tuner_loss_db,
-        total_loss_db=worst.total_loss_db,
-        efficiency_pct=worst.efficiency_pct,
+        judge_at=judge_at,
+        feedpoint_z=highest_swr.z_feedpoint,
+        tuner_z=highest_swr.z_after_balun,
+        swr=highest_swr.swr,
+        judged_swrs=tuple(sample.swr for sample in samples),
+        line_loss_db=least_efficient.line_loss_db,
+        tuner_loss_db=least_efficient.tuner_loss_db,
+        total_loss_db=least_efficient.total_loss_db,
+        efficiency_pct=least_efficient.efficiency_pct,
         min_tuner_resistance=min(sample.z_after_balun.real
                                  for sample in samples),
         balun_stress=balun_stress,
-        feedpoint_samples=tuple(feedpoint_samples),
+        judged_samples=judged_samples,
         swr_limit=max_swr,
     )
 
@@ -842,44 +928,60 @@ def print_configuration(args: argparse.Namespace, ground: GroundParameters) -> N
     print(f"Ground:     Sommerfeld-Norton, εr={ground.relative_permittivity:.1f}, "
           f"σ={ground.conductivity_s_per_m:.3f} S/m")
     print(f"Target:     SWR ≤ {args.max_swr:g} and "
-          f"R ≥ {MIN_TUNER_RESISTANCE_OHMS:.0f} Ω per band")
+          f"R ≥ {MIN_TUNER_RESISTANCE_OHMS:.0f} Ω per band, "
+          f"judged {args.judge_at.phrase}")
 
 
 def print_band_table(results: list[BandResult]) -> None:
     print()
-    header = (f"{'Band':<5} {'MHz':>7} {'Feedpoint Z (ohm)':>22} "
-              f"{'Tuner Z (ohm)':>20} {'SWR range':>11} {'Line':>6} "
+    header = (f"{'Band':<5} {'Judged MHz':>13} {'Feedpoint Z (ohm)':>22} "
+              f"{'Tuner Z (ohm)':>20} {'SWR':>11} {'Line':>6} "
               f"{'Tuner':>6} {'Total':>6} {'Eff':>5}")
     print(header)
     print("-" * len(header))
     for result in results:
-        swr_text = f"{_format_swr(result.swr_min)}-{_format_swr(result.swr)}"
         flag = "ok" if result.passes else ("lowR" if result.passes_swr else "SWR!")
         if result.balun_stress:
             flag += " B!"
-        print(f"{result.band.name:<5} {result.band.center_mhz:>7.3f} "
+        print(f"{result.band.name:<5} {_format_judged_freqs(result):>13} "
               f"{_format_z(result.feedpoint_z):>22} "
               f"{_format_z(result.tuner_z):>20} "
-              f"{swr_text:>11} "
+              f"{_format_judged_swrs(result):>11} "
               f"{result.line_loss_db:>5.2f} {result.tuner_loss_db:>6.2f} "
               f"{result.total_loss_db:>6.2f} {result.efficiency_pct:>4.0f}%  {flag}")
     print("-" * len(header))
     swr_limit = results[0].swr_limit
-    print("SWR, loss, and efficiency are worst case across each band "
-          "(edges + center); Z shown at band center.")
+    print(f"Judged {results[0].judge_at.phrase}: pass/fail uses the worst judged "
+          "frequency, loss and efficiency the least efficient one, and Z is "
+          "shown where SWR is highest.")
     print("Line/Tuner/Total columns are loss in dB; "
           f"pass = SWR <= {swr_limit:g} and R >= {MIN_TUNER_RESISTANCE_OHMS:.0f} ohm; "
           f"B! = balun stress (|Z| > {BALUN_STRESS_MAX_Z_OHMS:.0f} or "
           f"R < {BALUN_STRESS_MIN_R_OHMS:.0f} ohm at the balun)")
 
 
-def _format_swr(swr: float) -> str:
-    return ">100" if swr > 100 else f"{swr:.1f}"
+def _format_judged_freqs(result: BandResult) -> str:
+    """Judged frequencies, or the allocation edges when judging the whole band."""
+    if result.judge_at is JudgeAt.BAND:
+        return f"{result.band.low_mhz:.3f}-{result.band.high_mhz:.3f}"
+    return "/".join(f"{freq:.3f}"
+                    for freq in result.band.judged_freqs(result.judge_at))
 
 
 def _format_z(z_value: complex) -> str:
     sign = "+" if z_value.imag >= 0 else "-"
     return f"{z_value.real:.1f} {sign} j{abs(z_value.imag):.1f}"
+
+
+def _format_judged_swrs(result: BandResult) -> str:
+    """SWR at each judged frequency; the min-max range for the whole band."""
+    if result.judge_at is JudgeAt.BAND:
+        return f"{_format_swr(min(result.judged_swrs))}-{_format_swr(result.swr)}"
+    return "/".join(_format_swr(swr) for swr in result.judged_swrs)
+
+
+def _format_swr(swr: float) -> str:
+    return ">100" if swr > 100 else f"{swr:.1f}"
 
 
 def print_summary(results: list[BandResult]) -> None:
@@ -889,12 +991,13 @@ def print_summary(results: list[BandResult]) -> None:
     failing_bands = [result.band.name for result in results if not result.passes]
     stressed_bands = [result.band.name for result in results
                       if result.balun_stress]
+    judge_phrase = results[0].judge_at.phrase
     print()
     if not failing_bands:
-        print(f"ALL BANDS PASS (SWR <= {results[0].swr_limit:g} and "
-              f"R >= {MIN_TUNER_RESISTANCE_OHMS:.0f} ohm)")
+        print(f"ALL BANDS PASS {judge_phrase} (SWR <= {results[0].swr_limit:g} "
+              f"and R >= {MIN_TUNER_RESISTANCE_OHMS:.0f} ohm)")
     else:
-        print(f"FAILING BANDS: {', '.join(failing_bands)}")
+        print(f"FAILING BANDS {judge_phrase}: {', '.join(failing_bands)}")
     max_swr_text = ">100" if max_swr > 100 else f"{max_swr:.1f}"
     print(f"Max SWR: {max_swr_text}:1 | Min R: {min_resistance:.1f} ohm | "
           f"Worst efficiency: {worst_efficiency:.0f}%")
@@ -916,7 +1019,8 @@ def print_pattern_table(patterns: list[RadiationPattern]) -> None:
 
 def print_height_sweep_table(heights_ft: list[float],
                              sweep_results: list[list[BandResult]]) -> None:
-    print("\nSWR at tuner vs antenna height (ft)")
+    judge_phrase = sweep_results[0][0].judge_at.phrase
+    print(f"\nSWR at tuner vs antenna height (ft), judged {judge_phrase}")
     band_headers = "".join(f"{band.name:>8}" for band in BANDS)
     print(f"{'Height':>6}{band_headers}")
     for height, results in zip(heights_ft, sweep_results):
@@ -1029,7 +1133,7 @@ class AnalysisPlotter:
                     swr_from_impedance(
                         trial_line.transform_to_input(z_feedpoint, freq)
                         / balun_ratio, TUNER_REFERENCE_OHMS)
-                    for freq, z_feedpoint in result.feedpoint_samples)
+                    for freq, z_feedpoint in result.judged_samples)
                 row.append(min(swr, 15.0))
             swr_grid.append(row)
 
@@ -1152,11 +1256,13 @@ class ConfigurationOptimizer:
                  required_band_names: tuple[str, ...] | None = None,
                  max_antenna_ft: float | None = None,
                  min_feed_ft: float | None = None,
-                 max_feed_ft: float | None = None) -> None:
+                 max_feed_ft: float | None = None,
+                 judge_at: JudgeAt = DEFAULT_JUDGE_AT) -> None:
         self.feedpoint_supplier = feedpoint_supplier
         self.balun_ratio = balun_ratio
         self.feed_impedances = feed_impedances
         self.max_swr = max_swr
+        self.judge_at = judge_at
         if required_band_names is None:
             required_band_names = tuple(band.name for band in BANDS)
         self.required_band_names = required_band_names
@@ -1196,7 +1302,8 @@ class ConfigurationOptimizer:
                   feedpoint_impedances: list[complex]) -> ConfigurationResult | None:
         feed_line = LadderLine(feed_z0, feed_length_ft)
         band_results = [analyze_band(band, band_samples, feed_line,
-                                     self.balun_ratio, self.max_swr)
+                                     self.balun_ratio, self.max_swr,
+                                     self.judge_at)
                         for band, band_samples
                         in zip(BANDS, group_impedances_by_band(feedpoint_impedances))]
         required_results = [result for result in band_results
@@ -1214,8 +1321,10 @@ class ConfigurationOptimizer:
         )
 
 
-def print_best_configs(configs: list[ConfigurationResult]) -> None:
-    print("\nTop configurations (all bands pass, ranked by worst-band efficiency)")
+def print_best_configs(configs: list[ConfigurationResult],
+                       judge_at: JudgeAt) -> None:
+    print(f"\nTop configurations (required bands pass {judge_at.phrase}, "
+          "ranked by worst-band efficiency)")
     if not configs:
         print("  none found — no combination passes on all bands")
         return

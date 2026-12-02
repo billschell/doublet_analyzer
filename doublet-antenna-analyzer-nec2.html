@@ -39,9 +39,21 @@ const BAND_COLORS = {
 };
 const BAND_NAMES = Object.keys(BAND_COLORS);
 // Startup "must pass" selection: the ZS6BKW's rated bands. 10m is on the
-// maker's list but fails worst-case across its full 28.0-29.7 width, so it
-// starts unchecked (still analyzed and charted, dimmed).
+// maker's list but fails at its CW frequency (28.050 MHz) under the default
+// CW + Phone judging, so it starts unchecked (still analyzed and charted,
+// dimmed).
 const DEFAULT_REQUIRED_BANDS = ["40m", "20m", "17m", "12m"];
+// Which frequencies decide whether a band passes. The engine defines them
+// (Band.judged_freqs in doublet_analyzer.py); the server sends, per band,
+// the indices of the samples each choice uses.
+const JUDGE_OPTIONS = [
+  { id: "cw", label: "CW / Digital", phrase: "at CW / digital", swrHeader: "SWR @ CW" },
+  { id: "phone", label: "Phone", phrase: "at phone", swrHeader: "SWR @ Phone" },
+  { id: "both", label: "CW + Phone", phrase: "at CW + phone", swrHeader: "SWR CW / Ph" },
+  { id: "band", label: "Whole Band", phrase: "across the whole band", swrHeader: "SWR (band)" },
+];
+const DEFAULT_JUDGE_AT = "both";
+const judgeOption = judgeAt => JUDGE_OPTIONS.find(option => option.id === judgeAt);
 
 // ─── NEC2 backend (doublet_server.py) ────────────────────────────────
 // The feedpoint impedance now comes from real NEC2 modeling on the local
@@ -223,55 +235,60 @@ function tunerLossDb(afterBalunZ, Qu = 100) {
 }
 
 // ─── Main analysis function ──────────────────────────────────────────
-// feedpoints: [{band, fMHz, r, x}, ...] from the NEC2 server
-// selectedBands: array of band names that must pass (null = all bands).
-// Every band is analyzed either way; the aggregates (allPass, maxSWR, minR,
-// worstEff, lowRBands, stressBands) only consider the selected bands.
-// Each band is evaluated at its low edge, center, and high edge (fp.samples
-// from the server): SWR, loss, and efficiency are worst case across the
-// band; the displayed impedances are the band-center values.
+// feedpoints: [{band, samples: [{f, r, x}], judged: {cw: [index], ...}}]
+// from the NEC2 server. selectedBands: band names that must pass (null =
+// all bands); every band is analyzed either way, and the aggregates
+// (allPass, maxSWR, minR, worstEff, lowRBands, stressBands) only consider
+// the selected bands. judgeAt picks the samples that decide pass/fail:
+// SWR is the worst judged frequency, loss and efficiency the least
+// efficient one, and the displayed impedances are taken where SWR is
+// highest.
 function analyzeConfig(feedpoints, feedLenFt, feedZ0, balunRatio,
-                       maxSwr = DEFAULT_MAX_SWR, selectedBands = null) {
-  const results = feedpoints.map(fp => {
-    const samples = fp.samples.map(s => {
-      const feedPoint = { r: s.r, x: s.x };
-      const loss = ladderLineLoss(feedZ0, s.f);
-      const balunInput = transmissionLineTransform(feedPoint, feedZ0, feedLenFt, s.f, loss);
+                       maxSwr = DEFAULT_MAX_SWR, selectedBands = null,
+                       judgeAt = DEFAULT_JUDGE_AT) {
+  const results = feedpoints.map(bandFeed => {
+    const samples = bandFeed.judged[judgeAt].map(sampleIndex => {
+      const sample = bandFeed.samples[sampleIndex];
+      const feedPoint = { r: sample.r, x: sample.x };
+      const loss = ladderLineLoss(feedZ0, sample.f);
+      const balunInput = transmissionLineTransform(feedPoint, feedZ0, feedLenFt, sample.f, loss);
       const afterBalun = { r: balunInput.r / balunRatio, x: balunInput.x / balunRatio };
       const swr = Math.min(calcSWR(afterBalun, 50), 999);
-      const lineLoss = totalLineLoss(feedPoint, feedZ0, feedLenFt, s.f);
+      const lineLoss = totalLineLoss(feedPoint, feedZ0, feedLenFt, sample.f);
       const tLoss = tunerLossDb(afterBalun);
       const totalLoss = lineLoss + tLoss;
       const efficiency = 100 * Math.pow(10, -totalLoss / 10);
-      return { balunInput, afterBalun, swr, lineLoss, tLoss, totalLoss, efficiency };
+      return { freqMHz: sample.f, feedPoint, balunInput, afterBalun, swr,
+               lineLoss, tLoss, totalLoss, efficiency };
     });
-    const center = samples[Math.floor(samples.length / 2)];
-    const worst = samples.reduce((a, b) => (b.efficiency < a.efficiency ? b : a));
-    const swrMax = Math.max(...samples.map(s => s.swr));
-    const minR = Math.min(...samples.map(s => s.afterBalun.r));
-    const balunStress = samples.some(s =>
-      Math.hypot(s.balunInput.r, s.balunInput.x) > BALUN_STRESS_MAX_Z ||
-      s.balunInput.r < BALUN_STRESS_MIN_R);
+    const highestSwr = samples.reduce((worse, next) => (next.swr > worse.swr ? next : worse));
+    const leastEfficient = samples.reduce((worse, next) =>
+      (next.efficiency < worse.efficiency ? next : worse));
+    const minR = Math.min(...samples.map(sample => sample.afterBalun.r));
+    const balunStress = samples.some(sample =>
+      Math.hypot(sample.balunInput.r, sample.balunInput.x) > BALUN_STRESS_MAX_Z ||
+      sample.balunInput.r < BALUN_STRESS_MIN_R);
 
     return {
-      band: fp.band,
-      fMHz: fp.fMHz,
-      feedR: fp.r,
-      feedX: fp.x,
-      tunerR: center.afterBalun.r,
-      tunerX: center.afterBalun.x,
-      swr: swrMax,
-      swrMin: Math.min(...samples.map(s => s.swr)),
+      band: bandFeed.band,
+      judgedFreqs: samples.map(sample => sample.freqMHz),
+      judgedSwrs: samples.map(sample => sample.swr),
+      zFreqMHz: highestSwr.freqMHz,
+      feedR: highestSwr.feedPoint.r,
+      feedX: highestSwr.feedPoint.x,
+      tunerR: highestSwr.afterBalun.r,
+      tunerX: highestSwr.afterBalun.x,
+      swr: highestSwr.swr,
       minR: minR,
       balunStress: balunStress,
-      lineLossDb: worst.lineLoss,
-      tunerLossDb: worst.tLoss,
-      totalLossDb: worst.totalLoss,
-      efficiency: worst.efficiency,
-      passSWR: swrMax <= maxSwr,
+      lineLossDb: leastEfficient.lineLoss,
+      tunerLossDb: leastEfficient.tLoss,
+      totalLossDb: leastEfficient.totalLoss,
+      efficiency: leastEfficient.efficiency,
+      passSWR: highestSwr.swr <= maxSwr,
       passR: minR >= MIN_R,
-      pass: swrMax <= maxSwr && minR >= MIN_R,
-      selected: !selectedBands || selectedBands.includes(fp.band),
+      pass: highestSwr.swr <= maxSwr && minR >= MIN_R,
+      selected: !selectedBands || selectedBands.includes(bandFeed.band),
     };
   });
 
@@ -474,12 +491,12 @@ function EfficiencyBarChart({ results, title }) {
   );
 }
 
-function HeatmapChart({ feedpoints, feedZ0, balunRatio, setFeedLen, units, maxSwr, selectedBands }) {
+function HeatmapChart({ feedpoints, feedZ0, balunRatio, setFeedLen, units, maxSwr, selectedBands, judgeAt }) {
   const data = useMemo(() => {
     const feedLens = [];
     for (let fl = 10; fl <= 150; fl += 2) feedLens.push(fl);
     return feedLens.map(fl => {
-      const analysis = analyzeConfig(feedpoints, fl, feedZ0, balunRatio, maxSwr, selectedBands);
+      const analysis = analyzeConfig(feedpoints, fl, feedZ0, balunRatio, maxSwr, selectedBands, judgeAt);
       return {
         feedLen: fl,
         maxSWR: analysis.maxSWR,
@@ -487,7 +504,7 @@ function HeatmapChart({ feedpoints, feedZ0, balunRatio, setFeedLen, units, maxSw
         results: analysis.results,
       };
     });
-  }, [feedpoints, feedZ0, balunRatio, maxSwr, selectedBands]);
+  }, [feedpoints, feedZ0, balunRatio, maxSwr, selectedBands, judgeAt]);
 
   const bandNames = feedpoints.map(fp => fp.band);
   const cellH = 20;
@@ -733,7 +750,8 @@ function ElevationPatternChart({ pattern, color }) {
   );
 }
 
-function ImpedanceTable({ results, maxSwr }) {
+function ImpedanceTable({ results, maxSwr, judgeAt }) {
+  const swrHeader = judgeOption(judgeAt).swrHeader;
   return (
     <div style={{ overflowX: "auto" }}>
       <table style={{
@@ -742,7 +760,7 @@ function ImpedanceTable({ results, maxSwr }) {
       }}>
         <thead>
           <tr style={{ borderBottom: "2px solid rgba(255,255,255,0.15)" }}>
-            {["Band", "Feedpoint (NEC2, Ω)", "After Balun (Ω)", "SWR (band)", "Line Loss", "Tuner Loss", "Total Loss", "Efficiency"].map(h => (
+            {["Band", "Feedpoint (NEC2, Ω)", "After Balun (Ω)", swrHeader, "Line Loss", "Tuner Loss", "Total Loss", "Efficiency"].map(h => (
               <th key={h} style={{
                 padding: "8px 10px", textAlign: "left", fontSize: 10,
                 fontWeight: 700, color: "var(--text-secondary, #999)",
@@ -759,10 +777,10 @@ function ImpedanceTable({ results, maxSwr }) {
               opacity: r.selected === false ? 0.4 : 1,
             }}>
               <td style={{ padding: "7px 10px", fontWeight: 700, color: "var(--text-primary, #e0e0e0)" }}>{r.band}</td>
-              <td style={{ padding: "7px 10px", color: "var(--text-secondary, #9aa)" }}>
+              <td title={impedanceTooltip(r)} style={{ padding: "7px 10px", color: "var(--text-secondary, #9aa)" }}>
                 {r.feedR.toFixed(1)} {r.feedX >= 0 ? "+" : "−"} j{Math.abs(r.feedX).toFixed(1)}
               </td>
-              <td style={{ padding: "7px 10px", color: "var(--text-primary, #ccc)" }}>
+              <td title={impedanceTooltip(r)} style={{ padding: "7px 10px", color: "var(--text-primary, #ccc)" }}>
                 <span style={{
                   color: r.minR < MIN_R ? "#ef4444" : r.minR < 25 ? "#eab308" : "var(--text-primary, #ccc)",
                   fontWeight: r.minR < MIN_R ? 700 : 400,
@@ -772,13 +790,12 @@ function ImpedanceTable({ results, maxSwr }) {
                 {r.balunStress && <span title="extreme impedance at the balun — expect heating"
                   style={{ color: "#f97316", fontSize: 10 }}> ⚡</span>}
               </td>
-              <td style={{
-                padding: "7px 10px", fontWeight: 700,
-                color: swrColor(r.swr, maxSwr),
-              }}>
-                {r.swr - r.swrMin > 0.05
-                  ? `${r.swrMin > 100 ? ">100" : r.swrMin.toFixed(1)}–${r.swr > 100 ? ">100" : r.swr.toFixed(1)}`
-                  : (r.swr > 100 ? ">100" : r.swr.toFixed(1))}
+              <td title={`judged at ${r.judgedFreqs.map(freq => freq.toFixed(3)).join(" / ")} MHz`}
+                style={{
+                  padding: "7px 10px", fontWeight: 700,
+                  color: swrColor(r.swr, maxSwr),
+                }}>
+                {judgedSwrText(r, judgeAt)}
                 {r.pass ? " ✓" : r.passSWR ? "" : " ✗"}
               </td>
               <td style={{ padding: "7px 10px", color: "var(--text-primary, #ccc)" }}>
@@ -811,6 +828,26 @@ function ImpedanceTable({ results, maxSwr }) {
   );
 }
 
+function impedanceTooltip(result) {
+  return `at ${result.zFreqMHz.toFixed(3)} MHz, the judged frequency with the highest SWR`;
+}
+
+// SWR at each judged frequency ("2.6 / 1.8" for CW + Phone); the
+// lowest–highest range when judging the whole band.
+function judgedSwrText(result, judgeAt) {
+  if (judgeAt === "band") {
+    const lowest = Math.min(...result.judgedSwrs);
+    return result.swr - lowest > 0.05
+      ? `${formatSwr(lowest)}–${formatSwr(result.swr)}`
+      : formatSwr(result.swr);
+  }
+  return result.judgedSwrs.map(formatSwr).join(" / ");
+}
+
+function formatSwr(swr) {
+  return swr > 100 ? ">100" : swr.toFixed(1);
+}
+
 // ─── Main App ────────────────────────────────────────────────────────
 function DoubletAnalyzer() {
   // Defaults are the ZS6BKW (G0GSF) — a documented antenna the model
@@ -824,6 +861,7 @@ function DoubletAnalyzer() {
   const [units, setUnits] = useState("ft");
   const [maxSwr, setMaxSwr] = useState(DEFAULT_MAX_SWR);
   const [selectedBands, setSelectedBands] = useState(DEFAULT_REQUIRED_BANDS);
+  const [judgeAt, setJudgeAt] = useState(DEFAULT_JUDGE_AT);
   const [tab, setTab] = useState("explorer");
 
   // Site limits: bound the Best Configs sweep to what the site can hold.
@@ -933,18 +971,18 @@ function DoubletAnalyzer() {
     const antMaxQ = siteAntMax.toFixed(1);
     const feedMinQ = siteFeedMin.toFixed(1);
     const feedMaxQ = siteFeedMax.toFixed(1);
-    const key = `${heightQ}|${balunRatio}|${ground}|${scope}|${maxSwr}|${bandsQuery}|${antMaxQ}|${feedMinQ}|${feedMaxQ}`;
+    const key = `${heightQ}|${balunRatio}|${ground}|${scope}|${maxSwr}|${bandsQuery}|${judgeAt}|${antMaxQ}|${feedMinQ}|${feedMaxQ}`;
     const url = `/api/optimize?height=${heightQ}&balun=${balunRatio}&ground=${ground}`
       + (bestScopeAll ? "" : `&z0=${feedZ0}`)
-      + `&maxswr=${maxSwr}&bands=${bandsQuery}`
+      + `&maxswr=${maxSwr}&bands=${bandsQuery}&judge=${judgeAt}`
       + `&antmax=${antMaxQ}&feedmin=${feedMinQ}&feedmax=${feedMaxQ}`;
     return { key, url };
   }, [height, balunRatio, ground, bestScopeAll, feedZ0, maxSwr,
-      selectedBands, siteAntMax, siteFeedMin, siteFeedMax]);
+      selectedBands, judgeAt, siteAntMax, siteFeedMin, siteFeedMax]);
 
   // Sweep size and first-run estimate, shown next to the run button so the
   // cost of the settings is visible before committing to it. The search
-  // grids step by 2 ft; NEC2 costs ~0.85 s per new antenna length.
+  // grids step by 2 ft; NEC2 runs once per new antenna length.
   const sweepEstimate = useMemo(() => {
     const antHigh = Math.min(siteAntMax, 260);
     const antCount = antHigh < 10 ? 0 : Math.floor((antHigh - 10) / 2) + 1;
@@ -952,7 +990,10 @@ function DoubletAnalyzer() {
     const lastFeed = Math.floor(Math.min(siteFeedMax, 150) / 2) * 2;
     const feedCount = Math.max(0, (lastFeed - firstFeed) / 2 + 1);
     const z0Count = bestScopeAll ? FEED_IMPEDANCES.length : 1;
-    const seconds = antCount * 0.85;
+    let seconds = 0;
+    for (let lengthFt = 10; lengthFt <= antHigh; lengthFt += 2) {
+      seconds += necSecondsForLength(lengthFt);
+    }
     const timeText = seconds < 90
       ? `≈ ${Math.max(1, Math.round(seconds / 5) * 5)} s`
       : `≈ ${Math.round(seconds / 60)} min`;
@@ -1025,17 +1066,20 @@ function DoubletAnalyzer() {
   }, [tab, debouncedAntLen, debouncedHeight, ground]);
 
   const analysis = useMemo(
-    () => feedpoints ? analyzeConfig(feedpoints, feedLen, feedZ0, balunRatio, maxSwr, selectedBands) : null,
-    [feedpoints, feedLen, feedZ0, balunRatio, maxSwr, selectedBands]);
+    () => feedpoints
+      ? analyzeConfig(feedpoints, feedLen, feedZ0, balunRatio, maxSwr, selectedBands, judgeAt)
+      : null,
+    [feedpoints, feedLen, feedZ0, balunRatio, maxSwr, selectedBands, judgeAt]);
 
   const sweepAnalysis = useMemo(
     () => heightSweep
       ? heightSweep.map(entry => ({
           height: entry.height,
-          results: analyzeConfig(entry.bands, feedLen, feedZ0, balunRatio, maxSwr, selectedBands).results,
+          results: analyzeConfig(entry.bands, feedLen, feedZ0, balunRatio, maxSwr,
+                                 selectedBands, judgeAt).results,
         }))
       : null,
-    [heightSweep, feedLen, feedZ0, balunRatio, maxSwr, selectedBands]);
+    [heightSweep, feedLen, feedZ0, balunRatio, maxSwr, selectedBands, judgeAt]);
 
   const cardStyle = {
     background: "rgba(255,255,255,0.03)",
@@ -1255,6 +1299,24 @@ function DoubletAnalyzer() {
             }}>{maxSwr.toFixed(1)}:1</span>
           </div>
         </div>
+        <div>
+          <label style={labelStyle}>Judge Each Band At</label>
+          <div style={{ display: "flex", gap: 4 }}>
+            {JUDGE_OPTIONS.map(option => {
+              const active = judgeAt === option.id;
+              return (
+                <button key={option.id} onClick={() => setJudgeAt(option.id)} style={{
+                  flex: 1, padding: "8px 0", fontSize: 11, fontWeight: 700,
+                  fontFamily: "'JetBrains Mono', monospace", whiteSpace: "nowrap",
+                  background: active ? "rgba(45,212,191,0.15)" : "rgba(255,255,255,0.04)",
+                  color: active ? "#2dd4bf" : "var(--text-secondary, #8b949e)",
+                  border: active ? "1px solid rgba(45,212,191,0.3)" : "1px solid rgba(255,255,255,0.08)",
+                  borderRadius: 8, cursor: "pointer",
+                }}>{option.label}</button>
+              );
+            })}
+          </div>
+        </div>
         <div style={{ gridColumn: "1 / -1" }}>
           <label style={labelStyle}>Bands That Must Pass</label>
           <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
@@ -1309,11 +1371,12 @@ function DoubletAnalyzer() {
             }}>
               {(() => {
                 const scopeWord = selectedBands.length === BAND_NAMES.length ? "" : "SELECTED ";
+                const judgePhrase = judgeOption(judgeAt).phrase.toUpperCase();
                 return analysis.allPass
-                  ? `✓ ALL ${scopeWord}BANDS PASS (SWR ≤ ${maxSwr} and R ≥ ${MIN_R}Ω)`
+                  ? `✓ ALL ${scopeWord}BANDS PASS ${judgePhrase} (SWR ≤ ${maxSwr} and R ≥ ${MIN_R}Ω)`
                   : !analysis.allSWR
-                    ? `✗ SOME ${scopeWord}BANDS EXCEED ${maxSwr}:1 SWR`
-                    : `✗ SOME ${scopeWord}BANDS HAVE LOW RESISTANCE`;
+                    ? `✗ SOME ${scopeWord}BANDS EXCEED ${maxSwr}:1 SWR ${judgePhrase}`
+                    : `✗ SOME ${scopeWord}BANDS HAVE LOW RESISTANCE ${judgePhrase}`;
               })()}
             </span>
             <div style={{
@@ -1371,7 +1434,7 @@ function DoubletAnalyzer() {
               letterSpacing: "0.04em", textTransform: "uppercase", marginBottom: 12,
               fontFamily: "'JetBrains Mono', monospace"
             }}>Impedance Detail</div>
-            <ImpedanceTable results={analysis.results} maxSwr={maxSwr} />
+            <ImpedanceTable results={analysis.results} maxSwr={maxSwr} judgeAt={judgeAt} />
           </div>
 
           <div style={{
@@ -1380,9 +1443,13 @@ function DoubletAnalyzer() {
           }}>
             <strong style={{ color: "var(--text-primary, #e0e0e0)" }}>How to read this:</strong> "Feedpoint"
             is the NEC2-computed impedance at the antenna, including height and real-ground effects.
-            "After Balun" is the impedance the tuner sees. Every band is evaluated at its low edge,
-            center, and high edge: the SWR column shows the in-band range, and loss/efficiency are
-            worst case, so a ✓ means the whole band works — not just one spot frequency. SWR alone
+            "After Balun" is the impedance the tuner sees. Each band is judged at the frequencies
+            chosen under "Judge Each Band At": a typical CW / digital frequency, a typical phone
+            frequency, both, or the low edge, center, and high edge of the whole band. The SWR
+            column shows the SWR at each judged frequency (hover to see the frequencies), and a ✓
+            means every one of them passes; impedances are shown where SWR is highest, and
+            loss/efficiency are the worst case. 30m has no phone allocation, so it is always
+            judged at its CW frequency unless you choose Whole Band. SWR alone
             doesn't tell the full story — a low R (under ~15Ω) forces the tuner into a high-Q match
             that wastes power as heat, and a ⚡ marks bands where the impedance at the balun is
             extreme enough (|Z| &gt; {BALUN_STRESS_MAX_Z}Ω or R &lt; {BALUN_STRESS_MIN_R}Ω) to
@@ -1404,7 +1471,7 @@ function DoubletAnalyzer() {
           }}>Top Configurations — {balunRatio}:1 Balun at {formatLength(height, units)}, {ground} Ground,
           {bestScopeAll ? " any line impedance" : ` ${feedZ0}Ω line`}
           {siteLimited && ` — antenna ≤ ${formatLength(siteAntMax, units)}, feed ${formatLength(siteFeedMin, units)}–${formatLength(siteFeedMax, units)}`}
-          {" "}(SWR ≤ {maxSwr} and R ≥ {MIN_R}Ω, ranked by efficiency)</div>
+          {" "}(SWR ≤ {maxSwr} and R ≥ {MIN_R}Ω {judgeOption(judgeAt).phrase}, ranked by efficiency)</div>
           <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
             <button onClick={runBestConfigs} disabled={bestBusy} style={{
               padding: "9px 18px", fontSize: 13, fontWeight: 700,
@@ -1552,6 +1619,7 @@ function DoubletAnalyzer() {
             units={units}
             maxSwr={maxSwr}
             selectedBands={selectedBands}
+            judgeAt={judgeAt}
           />
           <div style={{ marginTop: 10, display: "flex", gap: 12, fontSize: 10, color: "#999" }}>
             <span>🟢 low SWR</span>
@@ -1579,7 +1647,7 @@ function DoubletAnalyzer() {
           </div>
           {sweepBusy || !sweepAnalysis ? (
             <div style={{ color: "#eab308", padding: 20, fontFamily: "'JetBrains Mono', monospace", fontSize: 12 }}>
-              ● Running NEC2 height sweep — a few seconds on first run…
+              ● Running NEC2 height sweep — about 25 s for a new antenna length or ground…
             </div>
           ) : (
             <>
@@ -1699,14 +1767,24 @@ function DoubletAnalyzer() {
         balun insertion loss. The startup configuration is the ZS6BKW / G0GSF
         multiband doublet (92 ft doublet, 40 ft of 450Ω window line, 1:1 balun,
         40 ft up) — a published design whose sub-2:1 bands (40/20/17/12m, with 10m
-        close) this model reproduces at the band centers; the table's SWR ranges
-        run higher because they are worst-case across each whole band. The startup
-        "must pass" selection matches those rated bands; the other bands stay
-        visible (dimmed) for reference. If the first screen doesn't show that
+        close) this model reproduces. Judged at CW + Phone, 10m misses at its CW
+        frequency (28.050 MHz), so the startup "must pass" selection is
+        40/20/17/12m; the other bands stay visible (dimmed) for reference. If
+        the first screen doesn't show that
         signature, something is wrong.
       </div>
     </div>
   );
+}
+
+// NEC2 time for one antenna length (all 48 band frequencies). Cost grows
+// with the segment count, which mirrors Nec2DoubletModel._segment_count
+// (segments ≤ λ/40 at 54 MHz, 11-301); fitted to measured runs as
+// 0.45 s + 2.1e-5 s × segments².
+function necSecondsForLength(lengthFt) {
+  const segmentLengthM = C / 54e6 / 40;
+  const segments = Math.min(301, Math.max(11, Math.ceil(lengthFt * M_PER_FT / segmentLengthM)));
+  return 0.45 + 2.1e-5 * segments * segments;
 }
 
 

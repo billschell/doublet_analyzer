@@ -4,7 +4,8 @@
 Recreates the interactivity of the original React app on top of the NEC2
 analysis engine in ``doublet_analyzer``: sliders for antenna length, feed
 line length, and antenna height; radio buttons for line impedance, balun
-ratio, and ground quality; live SWR / efficiency / heatmap / height-sweep
+ratio, ground quality, and the frequencies each band is judged at; live
+SWR / efficiency / heatmap / height-sweep
 charts; and a one-click optimizer whose results can be loaded back into the
 controls.
 
@@ -24,6 +25,7 @@ from matplotlib.widgets import Button, CheckButtons, RadioButtons, Slider
 from doublet_analyzer import (
     BALUN_RATIOS,
     BANDS,
+    DEFAULT_JUDGE_AT,
     FEED_IMPEDANCES,
     GROUND_PRESETS,
     MAX_HEIGHT_FT,
@@ -39,6 +41,7 @@ from doublet_analyzer import (
     ConfigurationResult,
     FeedpointCache,
     GroundParameters,
+    JudgeAt,
     LadderLine,
     analyze_band,
     efficiency_color,
@@ -78,8 +81,9 @@ def main() -> int:
         height_ft=args.height,
         ground_name=args.ground,
         max_swr=args.max_swr,
+        judge_at=args.judge_at,
     )
-    print("Building dashboard (initial NEC2 height sweep takes a few seconds) ...")
+    print("Building dashboard (the initial NEC2 height sweep takes about 25 s) ...")
     dashboard.build()
     dashboard.show()
     return 0
@@ -107,6 +111,11 @@ def _parse_args() -> argparse.Namespace:
                         help="initial maximum acceptable SWR, "
                              f"{MIN_SWR_LIMIT:g}-{MAX_SWR_LIMIT:g} "
                              f"(default {SWR_LIMIT:g})")
+    parser.add_argument("--judge-at", type=JudgeAt, default=DEFAULT_JUDGE_AT,
+                        metavar="{" + ",".join(mode.value for mode in JudgeAt) + "}",
+                        help="initial frequencies that decide whether a band "
+                             "passes: cw (CW/digital), phone, both (default), "
+                             "or band (low edge, center, and high edge)")
     parser.add_argument("--wire-radius-mm", type=float, default=1.0,
                         help="antenna wire radius in mm (default 1.0)")
     parser.add_argument("--nec2c", default="nec2c",
@@ -126,7 +135,8 @@ class DoubletDashboard:
     def __init__(self, cache: FeedpointCache, antenna_length_ft: float,
                  feed_length_ft: float, feed_z0: float, balun_ratio: int,
                  height_ft: float, ground_name: str,
-                 max_swr: float = SWR_LIMIT) -> None:
+                 max_swr: float = SWR_LIMIT,
+                 judge_at: JudgeAt = DEFAULT_JUDGE_AT) -> None:
         self.cache = cache
         self.antenna_length_ft = antenna_length_ft
         self.feed_length_ft = feed_length_ft
@@ -135,6 +145,7 @@ class DoubletDashboard:
         self.height_ft = height_ft
         self.ground_name = ground_name
         self.max_swr = max_swr
+        self.judge_at = judge_at
         # startup selection mirrors the web UI: the default (ZS6BKW)
         # antenna's rated bands must pass, the rest are informational
         self.selected_band_names = ZS6BKW_RATED_BANDS
@@ -213,9 +224,17 @@ class DoubletDashboard:
             options=list(GROUND_PRESETS),
             active_index=list(GROUND_PRESETS).index(self.ground_name))
         self.balun_radio = self._make_radio(
-            position=[0.15, 0.468, 0.075, 0.14], label_y=0.615, label="BALUN",
+            position=[0.15, 0.503, 0.075, 0.105], label_y=0.615, label="BALUN",
             options=[f"{ratio}:1" for ratio in BALUN_RATIOS],
             active_index=BALUN_RATIOS.index(self.balun_ratio))
+        judge_options = list(JudgeAt)
+        self.judge_radio = self._make_radio(
+            position=[0.15, 0.393, 0.085, 0.085], label_y=0.488,
+            label="JUDGE BANDS AT",
+            options=[mode.label for mode in judge_options],
+            active_index=judge_options.index(self.judge_at))
+        for option_label in self.judge_radio.labels:
+            option_label.set_fontsize(8)
 
     def _make_radio(self, position: list[float], label_y: float, label: str,
                     options: list[str], active_index: int) -> RadioButtons:
@@ -293,7 +312,8 @@ class DoubletDashboard:
 
         optimizer = ConfigurationOptimizer(
             feedpoint_supplier, self.balun_ratio, max_swr=self.max_swr,
-            required_band_names=self.selected_band_names)
+            required_band_names=self.selected_band_names,
+            judge_at=self.judge_at)
         best_configs = optimizer.find_best_configs(top_count=self.OPTIMIZER_TOP_COUNT)
         self._render_best_configs(best_configs)
         self._refresh_now()
@@ -320,6 +340,8 @@ class DoubletDashboard:
         self.balun_ratio = int(self.balun_radio.value_selected.split(":")[0])
         self.ground_name = self.ground_radio.value_selected
         self.max_swr = float(self.max_swr_slider.val)
+        self.judge_at = next(mode for mode in JudgeAt
+                             if mode.label == self.judge_radio.value_selected)
         check_states = (self.band_checks_left.get_status()
                         + self.band_checks_right.get_status())
         selected = tuple(band.name for band, checked
@@ -358,7 +380,7 @@ class DoubletDashboard:
                                                      height_ft, ground)
         feed_line = LadderLine(self.feed_z0, self.feed_length_ft)
         return [analyze_band(band, band_samples, feed_line, self.balun_ratio,
-                             self.max_swr)
+                             self.max_swr, self.judge_at)
                 for band, band_samples
                 in zip(BANDS, group_impedances_by_band(feedpoint_impedances))]
 
@@ -386,13 +408,15 @@ class DoubletDashboard:
                           if result.balun_stress]
         scope_word = ("ALL BANDS" if len(considered) == len(BANDS)
                       else "SELECTED BANDS")
+        judge_phrase = self.judge_at.phrase.upper()
         if not failing_bands:
             self.status_text.set_text(
-                f"{scope_word} PASS  (SWR ≤ {self.max_swr:g}, "
+                f"{scope_word} PASS {judge_phrase}  (SWR ≤ {self.max_swr:g}, "
                 f"R ≥ {MIN_TUNER_RESISTANCE_OHMS:.0f} Ω)")
             self.status_text.set_color(ACCENT_GREEN)
         else:
-            self.status_text.set_text(f"FAILING: {', '.join(failing_bands)}")
+            self.status_text.set_text(
+                f"FAILING {judge_phrase}: {', '.join(failing_bands)}")
             self.status_text.set_color(ACCENT_RED)
         max_swr_text = ">100" if max_swr > 100 else f"{max_swr:.1f}"
         stress_text = (f"  |  Balun stress: {', '.join(stressed_bands)}"
@@ -469,7 +493,7 @@ class DoubletDashboard:
                     swr_from_impedance(
                         trial_line.transform_to_input(z_feedpoint, freq)
                         / self.balun_ratio, TUNER_REFERENCE_OHMS)
-                    for freq, z_feedpoint in result.feedpoint_samples)
+                    for freq, z_feedpoint in result.judged_samples)
                 swr_row.append(min(swr, self.HEATMAP_MAX_SWR))
             swr_grid.append(swr_row)
         axes.pcolormesh(range(len(BANDS)), self.HEATMAP_FEED_LENGTHS_FT, swr_grid,

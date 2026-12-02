@@ -56,28 +56,49 @@ segments), and carries an `LD 5` conductivity load for copper
 The web UI and dashboard use these presets; the batch CLI accepts any
 values through `--ground-epsilon` and `--ground-sigma`.
 
-### Bands and frequency sampling
+### Bands and judged frequencies
 
-Each band is evaluated at its low edge, center, and high edge (US
+Every NEC2 run covers each band's allocation edges and center plus a
+typical CW / digital frequency and a typical phone (SSB) frequency (US
 allocations, MHz):
 
-| Band | Low | Center | High |
-|---|---|---|---|
-| 160m | 1.8 | 1.9 | 2.0 |
-| 80m | 3.5 | 3.75 | 4.0 |
-| 40m | 7.0 | 7.15 | 7.3 |
-| 30m | 10.1 | 10.125 | 10.15 |
-| 20m | 14.0 | 14.175 | 14.35 |
-| 17m | 18.068 | 18.118 | 18.168 |
-| 15m | 21.0 | 21.225 | 21.45 |
-| 12m | 24.89 | 24.94 | 24.99 |
-| 10m | 28.0 | 28.85 | 29.7 |
-| 6m | 50.0 | 52.0 | 54.0 |
+| Band | Low | Center | High | CW / Digital | Phone |
+|---|---|---|---|---|---|
+| 160m | 1.8 | 1.9 | 2.0 | 1.820 | 1.900 |
+| 80m | 3.5 | 3.75 | 4.0 | 3.550 | 3.850 |
+| 40m | 7.0 | 7.15 | 7.3 | 7.040 | 7.200 |
+| 30m | 10.1 | 10.125 | 10.15 | 10.120 | — |
+| 20m | 14.0 | 14.175 | 14.35 | 14.040 | 14.250 |
+| 17m | 18.068 | 18.118 | 18.168 | 18.085 | 18.140 |
+| 15m | 21.0 | 21.225 | 21.45 | 21.050 | 21.350 |
+| 12m | 24.89 | 24.94 | 24.99 | 24.905 | 24.960 |
+| 10m | 28.0 | 28.85 | 29.7 | 28.050 | 28.400 |
+| 6m | 50.0 | 52.0 | 54.0 | 50.090 | 50.150 |
 
-- SWR, line loss, tuner loss, and efficiency are the **worst** of the
-  three samples. Tables also show the best sample, so SWR reads as an
-  in-band range such as `1.7-2.9`.
-- Feedpoint and tuner impedances are shown at band center.
+A **judge-at** setting chooses which of those frequencies decide whether
+a band passes:
+
+| Setting | Judged frequencies |
+|---|---|
+| CW / Digital | the CW / digital frequency |
+| Phone | the phone frequency |
+| CW + Phone (default) | both; the band passes only if both do |
+| Whole Band | the low edge, center, and high edge |
+
+30m has no phone allocation, so Phone and CW + Phone judge it at its CW
+frequency. The tuner is retuned whenever you change frequency, so the
+operating-frequency settings ask whether it can match where you
+transmit; Whole Band asks whether the band stays within limits from edge
+to edge.
+
+- SWR and pass/fail use the **worst** judged frequency; line loss, tuner
+  loss, and efficiency come from the least efficient one.
+- Tables show the SWR at each judged frequency (`2.6/1.8` for CW +
+  Phone) or, for Whole Band, the range across the band (`1.7-2.9`).
+- Feedpoint and tuner impedances are shown at the judged frequency with
+  the highest SWR, so they agree with the SWR shown.
+- Switching the setting re-uses the cached NEC2 results; nothing is
+  re-run.
 - Radiation patterns are computed at band center only.
 
 ### Signal chain
@@ -111,7 +132,7 @@ At each sample frequency:
 
 ### Pass/fail
 
-A band **passes** when, at all three sample frequencies:
+A band **passes** when, at every judged frequency:
 
 - the SWR at the tuner is at or below the max SWR setting (1-30, default
   10), and
@@ -135,12 +156,14 @@ Searches every combination of:
 - feed line length 10-150 ft in 2 ft steps (71 lengths),
 - line impedance 300, 450, and 600 Ω,
 
-at the chosen height, ground, balun, and max SWR. NEC2 runs once per
-antenna length; the feed line and impedance variations reuse that result.
-A configuration qualifies when every must-pass band passes, and qualifying
-configurations are ranked by the efficiency of their worst must-pass band.
-Each new antenna length costs about 0.8 s of NEC2 time at 92 ft and about
-1.5 s at 250 ft, so a full search from a cold cache takes a few minutes.
+at the chosen height, ground, balun, max SWR, and judge-at setting. NEC2
+runs once per antenna length; the feed line and impedance variations
+reuse that result. A configuration qualifies when every must-pass band
+passes, and qualifying configurations are ranked by the efficiency of
+their worst must-pass band. NEC2 time per antenna length grows with the
+number of wire segments: about 0.5 s at 10 ft, 1.3 s at 92 ft, and 2.4 s
+from about 140 ft up. A full search from a cold cache takes about 4
+minutes; tighter site limits are much faster.
 
 ### Default configuration
 
@@ -151,10 +174,11 @@ ground. The model reproduces this published design's SWR near or under
 startup screen a sanity check: if it doesn't show that signature,
 something is wrong.
 
-The web UI and dashboard start with 40m, 20m, 17m, and 12m selected as
-must-pass (`ZS6BKW_RATED_BANDS` in `doublet_analyzer.py`), so they open
-with every selected band passing. 10m is not selected because it fails
-when judged across its full 28.0-29.7 MHz width.
+Bands are judged at CW + Phone by default. The web UI and dashboard
+start with 40m, 20m, 17m, and 12m selected as must-pass
+(`ZS6BKW_RATED_BANDS` in `doublet_analyzer.py`), so they open with every
+selected band passing. 10m is not selected because it fails at its CW
+frequency (13.7:1 at 28.050 MHz).
 
 ## Web UI
 
@@ -172,16 +196,19 @@ receives.
 
 **Controls**, shared by all tabs: antenna length (10-260 ft), feed line
 length (10-150 ft), antenna height (10-100 ft), ground quality, feed line
-impedance, balun ratio, max acceptable SWR (1-30 in 0.5 steps), and
-must-pass band checkboxes. A header toggle switches every length between
+impedance, balun ratio, max acceptable SWR (1-30 in 0.5 steps), **Judge
+Each Band At** (CW / Digital, Phone, CW + Phone, Whole Band), and
+must-pass band buttons. A header toggle switches every length between
 feet and metres; in metric the sliders step 0.1 m, and all calculations
 stay in feet, so results are the same either way.
 
 **Tabs**
 
 - **Explorer.** SWR and efficiency bar charts by band, and a table with
-  the NEC2 feedpoint impedance, the impedance after the balun, the in-band
-  SWR range, line/tuner/total loss, and efficiency. ⚡ marks balun stress.
+  the NEC2 feedpoint impedance, the impedance after the balun, the SWR at
+  each judged frequency, line/tuner/total loss, and efficiency. Hover
+  over an SWR or impedance cell to see the frequencies it refers to. ⚡
+  marks balun stress.
 - **Best Configs.** Runs the optimizer. The antenna and feed line sliders
   become site limits (max antenna length, min and max feed line) that
   shrink the search. The impedance buttons gain an **All** option that
@@ -205,22 +232,23 @@ stay in feet, so results are the same either way.
 
 **Caching.** The server keeps NEC2 results in memory, keyed by antenna
 length and height (rounded to 0.1 ft) and ground; the browser also caches
-responses. A new antenna length takes about 1 s; the Height tab's sweep
-takes about 15 s for a new antenna length or ground. Repeats are instant
-until the server restarts.
+responses. A new antenna length takes about 1-2 s; the Height tab's
+sweep takes about 25 s for a new antenna length or ground. Repeats are
+instant until the server restarts.
 
 ### JSON API
 
 | Endpoint | Parameters | Returns |
 |---|---|---|
-| `GET /api/feedpoint` | `length` (10-300 ft), `height` (10-100 ft), `ground` | Per band: center-frequency `r`/`x`, plus `samples` at the low edge, center, and high edge |
+| `GET /api/feedpoint` | `length` (10-300 ft), `height` (10-100 ft), `ground` | Per band: `samples` (`f`, `r`, `x`) at every frequency in the band table, and `judged`, which maps each judge-at value (`cw`, `phone`, `both`, `band`) to indices into `samples` |
 | `GET /api/height-sweep` | `length`, `ground` | The same per-band data at each height from 10 to 100 ft in 5 ft steps |
-| `GET /api/optimize` | `height`, `balun`, `ground`; optional `z0`, `maxswr` (1-30), `bands` (comma-separated must-pass list), `antmax`, `feedmin`, `feedmax` (site limits within the search grid) | Top 20 configurations with per-band SWR |
+| `GET /api/optimize` | `height`, `balun`, `ground`; optional `z0`, `maxswr` (1-30), `bands` (comma-separated must-pass list), `judge` (`cw`, `phone`, `both`, `band`), `antmax`, `feedmin`, `feedmax` (site limits within the search grid) | Top 20 configurations with per-band SWR |
 | `GET /api/pattern` | `length`, `height`, `ground` | Per band at center frequency: maximum gain, takeoff angle, azimuth and elevation cuts |
 
 `ground` is `Poor`, `Average` (default), or `Good`. For `/api/optimize`,
 omitted options mean all three line impedances, SWR limit 10, all bands
-required, and no site limits; an omitted `balun` defaults to 4. Invalid
+required, judging at CW + phone (`both`), and no site limits; an omitted
+`balun` defaults to 4. Invalid
 parameters return HTTP 400 with `{"error": "..."}`; a nec2c failure
 returns HTTP 500.
 
@@ -234,7 +262,8 @@ A matplotlib window with:
 
 - sliders for antenna length (10-260 ft), feed line length (10-150 ft),
   antenna height (10-100 ft), and max acceptable SWR (1-30)
-- radio buttons for line impedance, balun ratio, and ground quality
+- radio buttons for line impedance, balun ratio, ground quality, and
+  "Judge bands at" (CW / Digital, Phone, CW + Phone, Whole Band)
 - "Bands that must pass" checkboxes (clearing them all counts as all bands
   selected)
 - four live charts: SWR by band, efficiency by band, SWR against feed line
@@ -247,12 +276,13 @@ A matplotlib window with:
   it into the controls. The window doesn't respond while the search runs.
 
 Changing the antenna length or ground needs new NEC2 runs for the height
-chart (about 15 s); feed line, balun, and SWR changes reuse cached
-impedances and redraw immediately.
+chart (about 25 s, as does the first draw); feed line, balun, SWR, and
+judge-at changes reuse cached impedances and redraw immediately.
 
 Options set the starting state: `--antenna-length`, `--feed-length`,
 `--z0`, `--balun`, `--height`, `--ground {Poor,Average,Good}`,
-`--max-swr`, `--wire-radius-mm`, and `--nec2c`.
+`--max-swr`, `--judge-at {cw,phone,both,band}`, `--wire-radius-mm`, and
+`--nec2c`.
 
 ## Batch CLI
 
@@ -264,8 +294,9 @@ python3 doublet_analyzer.py
 python3 doublet_analyzer.py --height 35
 python3 doublet_analyzer.py --antenna-length 64 --feed-length 94 --z0 600 --balun 4
 
-# Relax the SWR limit
+# Relax the SWR limit, or judge only where you operate
 python3 doublet_analyzer.py --max-swr 15
+python3 doublet_analyzer.py --judge-at phone
 
 # Search antenna and feed line lengths for the bands you need
 python3 doublet_analyzer.py --optimize --bands 40m,20m,17m,12m
@@ -279,6 +310,7 @@ python3 doublet_analyzer.py --optimize --bands 40m,20m,17m,12m
 | `--balun` | 1 | Balun ratio N:1: 1, 2, 4, 6, or 9 |
 | `--height` | 40 | Antenna height, 10-100 ft |
 | `--max-swr` | 10 | SWR limit for a band to pass, 1-30 |
+| `--judge-at` | `both` | Frequencies that decide pass/fail: `cw`, `phone`, `both`, or `band` |
 | `--ground-epsilon` | 13 | Ground relative permittivity |
 | `--ground-sigma` | 0.005 | Ground conductivity (S/m) |
 | `--wire-radius-mm` | 1.0 | Antenna wire radius (mm) |
@@ -291,15 +323,15 @@ python3 doublet_analyzer.py --optimize --bands 40m,20m,17m,12m
 `--bands` affects only the optimizer. The band table and the summary
 always judge all ten bands, so a default run lists the bands the ZS6BKW
 isn't designed for (160, 80, 30, 15, 10, and 6m) as failing. Without
-`--bands`, `--optimize` requires every band to pass, including 160m and
-the full widths of 10m and 6m.
+`--bands`, `--optimize` requires every band to pass, including 160m.
 
 **Text output**
 
 - the configuration being analyzed
-- a band table: center frequency, feedpoint Z, tuner Z, SWR range,
-  line/tuner/total loss, efficiency, and a flag (`ok`, `SWR!`, `lowR`, plus
-  `B!` for balun stress)
+- a band table: judged frequencies (or the band edges for Whole Band),
+  feedpoint Z, tuner Z, SWR at each judged frequency, line/tuner/total
+  loss, efficiency, and a flag (`ok`, `SWR!`, `lowR`, plus `B!` for balun
+  stress)
 - a summary: failing bands, max SWR, minimum resistance, worst
   efficiency, and balun-stress bands
 - a radiation pattern summary: maximum gain, takeoff elevation, and
@@ -319,7 +351,7 @@ the full widths of 10m and 6m.
   (skipped with `--no-height-sweep`)
 - `radiation_patterns.png`: polar azimuth and elevation cuts, all bands
 
-A default run takes about 20 s, most of it the 19-height sweep.
+A default run takes about 27 s, most of it the 19-height sweep.
 `--optimize` adds a few minutes, because the batch tool runs NEC2 afresh
 for every antenna length.
 
@@ -335,5 +367,8 @@ for every antenna length.
   included.
 - **Antenna shape.** The antenna is a straight, level, bare wire: no
   inverted-V, sag, or insulation.
-- **Between-sample peaks.** Three samples per band can miss an SWR peak
-  between them on the wide bands (80m, 10m, 6m).
+- **Between-sample peaks.** In Whole Band mode, three samples per band
+  can miss an SWR peak between them on the wide bands (80m, 10m, 6m).
+- **Your exact frequencies.** The CW / digital and phone frequencies are
+  typical US operating spots; if you work elsewhere in a band, Whole Band
+  is the safer check.

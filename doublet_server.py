@@ -2,21 +2,26 @@
 """Local HTTP bridge between the React UI and the NEC2 engine.
 
 Serves the NEC2-backed React app (``doublet-antenna-analyzer-nec2.html``)
-and three JSON endpoints, using only the Python standard library:
+and four JSON endpoints, using only the Python standard library:
 
 - ``GET /api/feedpoint?length=&height=&ground=`` — per-band feedpoint
-  impedances for one doublet geometry, sampled at each band's low edge,
-  center, and high edge
-- ``GET /api/height-sweep?length=&ground=`` — feedpoint impedances at
+  impedances for one doublet geometry at every ``Band.sample_freqs``
+  frequency, plus, for each JudgeAt choice, the indices of the samples
+  that decide pass/fail
+- ``GET /api/height-sweep?length=&ground=`` — the same per-band data at
   10-100 ft in 5 ft steps, batched into one response
 - ``GET /api/optimize?height=&balun=&ground=[&z0=][&maxswr=][&bands=]
-  [&antmax=][&feedmin=][&feedmax=]`` — server-side antenna/feed line sweep
-  returning the top configurations; the optional ``z0`` restricts the sweep
-  to one line impedance (otherwise all impedances are searched), ``maxswr``
-  sets the per-band SWR acceptance limit (default 10), ``bands`` is a
-  comma-separated list of the bands that must pass (default: all analyzed
-  bands), and ``antmax``/``feedmin``/``feedmax`` bound the swept antenna
-  and feed line lengths to what a site can accommodate
+  [&judge=][&antmax=][&feedmin=][&feedmax=]`` — server-side antenna/feed
+  line sweep returning the top configurations; the optional ``z0``
+  restricts the sweep to one line impedance (otherwise all impedances are
+  searched), ``maxswr`` sets the per-band SWR acceptance limit (default
+  10), ``bands`` is a comma-separated list of the bands that must pass
+  (default: all analyzed bands), ``judge`` picks the frequencies that
+  decide pass/fail (cw, phone, both, or band; default both), and
+  ``antmax``/``feedmin``/``feedmax`` bound the swept antenna and feed line
+  lengths to what a site can accommodate
+- ``GET /api/pattern?length=&height=&ground=`` — far-field radiation
+  pattern cuts for every band at its center frequency
 
 All NEC2 work goes through a shared FeedpointCache, so repeated queries for
 the same geometry are instant. nec2c calls are serialized with a lock, which
@@ -35,6 +40,7 @@ from pathlib import Path
 from doublet_analyzer import (
     BALUN_RATIOS,
     BANDS,
+    DEFAULT_JUDGE_AT,
     FEED_IMPEDANCES,
     GROUND_PRESETS,
     MAX_HEIGHT_FT,
@@ -45,6 +51,7 @@ from doublet_analyzer import (
     ConfigurationOptimizer,
     FeedpointCache,
     GroundParameters,
+    JudgeAt,
     PatternCache,
     group_impedances_by_band,
     parse_band_names,
@@ -139,6 +146,7 @@ class Nec2Service:
         feed_impedances = _feed_impedances_param(params)
         max_swr = _max_swr_param(params)
         required_bands = _bands_param(params)
+        judge_at = _judge_param(params)
         max_antenna, min_feed, max_feed = _site_limit_params(params)
 
         def feedpoint_supplier(antenna_length_ft: float) -> list[complex]:
@@ -149,7 +157,8 @@ class Nec2Service:
                                            required_bands,
                                            max_antenna_ft=max_antenna,
                                            min_feed_ft=min_feed,
-                                           max_feed_ft=max_feed)
+                                           max_feed_ft=max_feed,
+                                           judge_at=judge_at)
         configs = optimizer.find_best_configs(top_count=self.OPTIMIZER_TOP_COUNT)
         return {"configs": [
             {"antLen": config.antenna_length_ft,
@@ -189,17 +198,23 @@ class Nec2Service:
 
     def _band_payload(self, length_ft: float, height_ft: float,
                       ground: GroundParameters) -> list[dict]:
-        """Per-band feedpoint data: center r/x plus edge+center samples."""
+        """Per-band feedpoint data: every sample, and which ones each JudgeAt uses.
+
+        ``judged`` maps each JudgeAt value to indices into ``samples``, so
+        the browser applies the same pass/fail frequencies as the engine
+        without comparing floats or duplicating the band table.
+        """
         impedances = self._impedances(length_ft, height_ft, ground)
         payload = []
         for band, band_samples in zip(BANDS,
                                       group_impedances_by_band(impedances)):
-            center_freq, center_z = band_samples[len(band_samples) // 2]
             payload.append({
-                "band": band.name, "fMHz": center_freq,
-                "r": center_z.real, "x": center_z.imag,
+                "band": band.name,
                 "samples": [{"f": freq, "r": z_sample.real, "x": z_sample.imag}
                             for freq, z_sample in band_samples],
+                "judged": {mode.value: [band.sample_freqs.index(freq)
+                                        for freq in band.judged_freqs(mode)]
+                           for mode in JudgeAt},
             })
         return payload
 
@@ -260,6 +275,15 @@ def _bands_param(params: dict[str, str]) -> tuple[str, ...] | None:
     if "bands" not in params:
         return None
     return parse_band_names(params["bands"])
+
+
+def _judge_param(params: dict[str, str]) -> JudgeAt:
+    """Optional pass/fail frequencies; absent means CW + phone."""
+    try:
+        return JudgeAt(params.get("judge", DEFAULT_JUDGE_AT.value))
+    except ValueError as exc:
+        allowed = ", ".join(mode.value for mode in JudgeAt)
+        raise ValueError(f"judge must be one of {allowed}") from exc
 
 
 def _site_limit_params(
